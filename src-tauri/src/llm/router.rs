@@ -1,0 +1,530 @@
+//! Free-model router.
+//!
+//! Keeps an ordered chain of free models. For each request it picks the first
+//! model that has a key, is not cooling down, fits the request's size, and
+//! supports tools. When a model hits a rate limit, runs out of quota, or
+//! fails, the router records why, cools it down until the provider says the
+//! limit resets, and moves on to the next model.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, RwLock};
+
+use serde::Serialize;
+use serde_json::Value;
+use sqlx::SqlitePool;
+
+use super::client::{self, Completion};
+use super::providers::{self, ModelCandidate, Provider};
+use super::ratelimit::{Failure, RateInfo};
+use super::{Message, Usage, estimate_tokens, now_ms};
+use crate::db;
+use crate::secrets::KeyStore;
+
+/// Tokens reserved for the model's reply when checking context fit.
+const OUTPUT_RESERVE: u64 = 2048;
+const MAX_CHAIN: usize = 15;
+
+/// Events the router reports while serving one request.
+#[derive(Debug, Clone)]
+pub enum RouterEvent {
+    Token(String),
+    /// A model was picked. `reason` says why the previous one was skipped.
+    ModelSelected {
+        key: String,
+        reason: Option<String>,
+    },
+    /// Text already streamed from a failed model should be thrown away.
+    DiscardPartial,
+}
+
+#[derive(Debug, Default, Clone)]
+struct LimitState {
+    cooldown_until: Option<i64>,
+    reason: Option<String>,
+    last_rate: RateInfo,
+}
+
+/// Per-model status for the usage panel.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelStatus {
+    pub key: String,
+    pub provider: Provider,
+    pub model: String,
+    pub context_window: u64,
+    /// "ready" | "cooling" | "no_key" | "auth_failed"
+    pub state: &'static str,
+    pub cooldown_until: Option<i64>,
+    pub reason: Option<String>,
+    pub active: bool,
+    pub requests_today: i64,
+    pub prompt_tokens_today: i64,
+    pub completion_tokens_today: i64,
+    pub failures_today: i64,
+    pub remaining_requests: Option<u64>,
+    pub remaining_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RefreshResult {
+    pub chain: Vec<ModelCandidate>,
+    pub errors: Vec<String>,
+}
+
+pub struct ModelRouter {
+    http: reqwest::Client,
+    pool: SqlitePool,
+    pub keys: KeyStore,
+    chain: RwLock<Vec<ModelCandidate>>,
+    limits: Mutex<HashMap<String, LimitState>>,
+    auth_failed: Mutex<HashSet<Provider>>,
+    active: Mutex<Option<String>>,
+}
+
+fn today(now: i64) -> i64 {
+    now.div_euclid(86_400_000)
+}
+
+impl ModelRouter {
+    pub async fn load(pool: SqlitePool) -> Result<Self, sqlx::Error> {
+        let chain: Vec<ModelCandidate> = db::get_setting(&pool, "model_chain")
+            .await?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+
+        let mut limits = HashMap::new();
+        for (key, until, reason) in db::load_cooldowns(&pool, now_ms()).await? {
+            limits.insert(
+                key,
+                LimitState {
+                    cooldown_until: Some(until),
+                    reason: Some(reason),
+                    last_rate: RateInfo::default(),
+                },
+            );
+        }
+
+        Ok(Self {
+            http: client::build_http_client(),
+            pool,
+            keys: KeyStore::default(),
+            chain: RwLock::new(chain),
+            limits: Mutex::new(limits),
+            auth_failed: Mutex::new(HashSet::new()),
+            active: Mutex::new(None),
+        })
+    }
+
+    pub fn chain(&self) -> Vec<ModelCandidate> {
+        self.chain.read().expect("chain lock").clone()
+    }
+
+    /// Call after the user changes a key so a failed provider gets retried.
+    pub fn clear_auth_failure(&self, provider: Provider) {
+        self.auth_failed
+            .lock()
+            .expect("auth lock")
+            .remove(&provider);
+    }
+
+    /// Rebuilds the chain from every provider's live model list.
+    pub async fn refresh_models(&self) -> Result<RefreshResult, String> {
+        let mut found = Vec::new();
+        let mut errors = Vec::new();
+        for provider in Provider::ALL {
+            let key = self.keys.get(provider);
+            if provider.needs_key() && key.is_none() {
+                continue;
+            }
+            match providers::discover(&self.http, provider, key.as_deref()).await {
+                Ok(models) => found.extend(models),
+                // Ollama not running is normal; don't report it.
+                Err(_) if provider == Provider::Ollama => {}
+                Err(e) => errors.push(e),
+            }
+        }
+        let chain = providers::build_chain(found, MAX_CHAIN);
+        let json = serde_json::to_string(&chain).map_err(|e| e.to_string())?;
+        db::set_setting(&self.pool, "model_chain", &json)
+            .await
+            .map_err(|e| e.to_string())?;
+        *self.chain.write().expect("chain lock") = chain.clone();
+        Ok(RefreshResult { chain, errors })
+    }
+
+    /// Picks the first usable model, or explains why none is usable.
+    fn pick(
+        &self,
+        needed_tokens: u64,
+        needs_tools: bool,
+        skip: &HashSet<String>,
+        now: i64,
+    ) -> Result<ModelCandidate, String> {
+        let chain = self.chain.read().expect("chain lock");
+        if chain.is_empty() {
+            return Err(
+                "No models configured. Add an API key in Settings, then refresh models.".into(),
+            );
+        }
+        let limits = self.limits.lock().expect("limits lock");
+        let auth_failed = self.auth_failed.lock().expect("auth lock");
+        let mut soonest: Option<i64> = None;
+        let mut too_small = 0;
+
+        for c in chain.iter() {
+            let key = c.key();
+            if skip.contains(&key)
+                || auth_failed.contains(&c.provider)
+                || !self.keys.has_key(c.provider)
+            {
+                continue;
+            }
+            if needs_tools && !c.supports_tools {
+                continue;
+            }
+            if c.context_window < needed_tokens {
+                too_small += 1;
+                continue;
+            }
+            if let Some(until) = limits.get(&key).and_then(|l| l.cooldown_until)
+                && until > now
+            {
+                soonest = Some(soonest.map_or(until, |s| s.min(until)));
+                continue;
+            }
+            return Ok(c.clone());
+        }
+
+        Err(match soonest {
+            Some(at) => format!(
+                "All free models are rate-limited. The next one frees up in {}s.",
+                (at - now + 999) / 1000
+            ),
+            None if too_small > 0 => format!(
+                "This conversation (~{needed_tokens} tokens) is too large for every available model. Start a new chat."
+            ),
+            None => "No usable model: check your API keys in Settings.".into(),
+        })
+    }
+
+    /// Sends one chat request, switching models until one succeeds.
+    pub async fn chat(
+        &self,
+        messages: &[Message],
+        tools: Option<&Value>,
+        on: &mut (dyn FnMut(RouterEvent) + Send),
+    ) -> Result<Completion, String> {
+        let mut size = messages
+            .iter()
+            .map(|m| {
+                serde_json::to_string(m)
+                    .map(|s| estimate_tokens(&s))
+                    .unwrap_or(0)
+            })
+            .sum::<u64>();
+        if let Some(t) = tools {
+            size += estimate_tokens(&t.to_string());
+        }
+        let needed = size + OUTPUT_RESERVE;
+
+        let mut skip = HashSet::new();
+        let mut reason: Option<String> = None;
+        loop {
+            let candidate = self.pick(needed, tools.is_some(), &skip, now_ms())?;
+            let key = candidate.key();
+            *self.active.lock().expect("active lock") = Some(key.clone());
+            on(RouterEvent::ModelSelected {
+                key: key.clone(),
+                reason: reason.take(),
+            });
+
+            let api_key = self.keys.get(candidate.provider);
+            let result = {
+                let mut on_token = |t: &str| on(RouterEvent::Token(t.to_string()));
+                client::stream_chat(
+                    &self.http,
+                    &candidate,
+                    api_key.as_deref(),
+                    messages,
+                    tools,
+                    &mut on_token,
+                )
+                .await
+            };
+
+            match result {
+                Ok(completion) => {
+                    let usage = completion.usage.unwrap_or(Usage {
+                        prompt_tokens: size,
+                        completion_tokens: estimate_tokens(&completion.content),
+                    });
+                    self.after_success(&key, &completion.rate, usage).await;
+                    return Ok(completion);
+                }
+                Err(e) => {
+                    let e = *e;
+                    if e.partial {
+                        on(RouterEvent::DiscardPartial);
+                    }
+                    let _ = db::record_usage(&self.pool, today(now_ms()), &key, 0, 0, true).await;
+                    reason = Some(
+                        self.after_failure(&candidate, e.failure, e.rate, &mut skip)
+                            .await?,
+                    );
+                }
+            }
+        }
+    }
+
+    async fn after_success(&self, key: &str, rate: &RateInfo, usage: Usage) {
+        let exhausted = rate.exhausted_until();
+        {
+            let mut limits = self.limits.lock().expect("limits lock");
+            let state = limits.entry(key.to_string()).or_default();
+            state.last_rate = rate.clone();
+            state.cooldown_until = exhausted;
+            state.reason = exhausted.map(|_| "quota used up; waiting for reset".to_string());
+        }
+        if let Some(until) = exhausted {
+            let _ = db::save_cooldown(&self.pool, key, until, "quota used up").await;
+        }
+        let _ = db::record_usage(
+            &self.pool,
+            today(now_ms()),
+            key,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            false,
+        )
+        .await;
+    }
+
+    /// Records a failure. Returns the reason to show when switching, or an
+    /// error if switching models cannot help.
+    async fn after_failure(
+        &self,
+        candidate: &ModelCandidate,
+        failure: Failure,
+        rate: RateInfo,
+        skip: &mut HashSet<String>,
+    ) -> Result<String, String> {
+        let key = candidate.key();
+        let (cooldown, reason) = match failure {
+            Failure::RateLimited { until, message } => {
+                (Some(until), format!("rate limited: {message}"))
+            }
+            Failure::ModelUnavailable { until, message } => {
+                (Some(until), format!("unavailable: {message}"))
+            }
+            Failure::Transient { until, message } => (Some(until), format!("error: {message}")),
+            Failure::TooLarge { message } => {
+                skip.insert(key.clone());
+                (None, format!("request too large: {message}"))
+            }
+            Failure::Auth { message } => {
+                self.auth_failed
+                    .lock()
+                    .expect("auth lock")
+                    .insert(candidate.provider);
+                (
+                    None,
+                    format!("{} key rejected: {message}", candidate.provider.id()),
+                )
+            }
+            Failure::Fatal { message } => return Err(message),
+        };
+
+        {
+            let mut limits = self.limits.lock().expect("limits lock");
+            let state = limits.entry(key.clone()).or_default();
+            state.last_rate = rate;
+            if cooldown.is_some() {
+                state.cooldown_until = cooldown;
+            }
+            state.reason = Some(reason.clone());
+        }
+        if let Some(until) = cooldown {
+            let _ = db::save_cooldown(&self.pool, &key, until, &reason).await;
+        }
+        Ok(format!("{key} {reason}"))
+    }
+
+    /// Snapshot of every model in the chain for the usage panel.
+    pub async fn status(&self) -> Vec<ModelStatus> {
+        let now = now_ms();
+        let usage = db::load_usage(&self.pool, today(now))
+            .await
+            .unwrap_or_default();
+        let chain = self.chain();
+        let limits = self.limits.lock().expect("limits lock").clone();
+        let auth_failed = self.auth_failed.lock().expect("auth lock").clone();
+        let active = self.active.lock().expect("active lock").clone();
+
+        chain
+            .into_iter()
+            .map(|c| {
+                let key = c.key();
+                let limit = limits.get(&key).cloned().unwrap_or_default();
+                let cooling = limit.cooldown_until.filter(|&u| u > now);
+                let state = if !self.keys.has_key(c.provider) {
+                    "no_key"
+                } else if auth_failed.contains(&c.provider) {
+                    "auth_failed"
+                } else if cooling.is_some() {
+                    "cooling"
+                } else {
+                    "ready"
+                };
+                let u = usage.get(&key).copied().unwrap_or_default();
+                ModelStatus {
+                    active: active.as_deref() == Some(key.as_str()),
+                    provider: c.provider,
+                    model: c.model,
+                    context_window: c.context_window,
+                    state,
+                    cooldown_until: cooling,
+                    reason: if state == "ready" { None } else { limit.reason },
+                    requests_today: u.requests,
+                    prompt_tokens_today: u.prompt_tokens,
+                    completion_tokens_today: u.completion_tokens,
+                    failures_today: u.failures,
+                    remaining_requests: limit.last_rate.remaining_requests,
+                    remaining_tokens: limit.last_rate.remaining_tokens,
+                    key,
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Ollama needs no API key, so these tests never touch the OS keychain.
+    fn local(model: &str, context_window: u64) -> ModelCandidate {
+        ModelCandidate {
+            provider: Provider::Ollama,
+            model: model.into(),
+            context_window,
+            supports_tools: true,
+        }
+    }
+
+    async fn router_with(chain: Vec<ModelCandidate>) -> ModelRouter {
+        let router = ModelRouter::load(db::init_in_memory().await).await.unwrap();
+        *router.chain.write().unwrap() = chain;
+        router
+    }
+
+    #[tokio::test]
+    async fn picks_first_model_in_chain() {
+        let r = router_with(vec![local("a", 32_000), local("b", 32_000)]).await;
+        let picked = r.pick(1000, true, &HashSet::new(), 0).unwrap();
+        assert_eq!(picked.model, "a");
+    }
+
+    #[tokio::test]
+    async fn switches_to_next_model_after_rate_limit() {
+        let r = router_with(vec![local("a", 32_000), local("b", 32_000)]).await;
+        let a = local("a", 32_000);
+        let reason = r
+            .after_failure(
+                &a,
+                Failure::RateLimited {
+                    until: now_ms() + 60_000,
+                    message: "limit".into(),
+                },
+                RateInfo::default(),
+                &mut HashSet::new(),
+            )
+            .await
+            .unwrap();
+        assert!(reason.contains("rate limited"));
+        let picked = r.pick(1000, true, &HashSet::new(), now_ms()).unwrap();
+        assert_eq!(picked.model, "b");
+
+        // Cooldown survives a restart via the database.
+        let reloaded = ModelRouter::load(r.pool.clone()).await.unwrap();
+        assert!(reloaded.limits.lock().unwrap().contains_key("ollama/a"));
+    }
+
+    #[tokio::test]
+    async fn returns_to_model_after_cooldown_ends() {
+        let r = router_with(vec![local("a", 32_000), local("b", 32_000)]).await;
+        r.limits.lock().unwrap().insert(
+            "ollama/a".into(),
+            LimitState {
+                cooldown_until: Some(5_000),
+                ..LimitState::default()
+            },
+        );
+        assert_eq!(
+            r.pick(1000, true, &HashSet::new(), 4_000).unwrap().model,
+            "b"
+        );
+        assert_eq!(
+            r.pick(1000, true, &HashSet::new(), 6_000).unwrap().model,
+            "a"
+        );
+    }
+
+    #[tokio::test]
+    async fn skips_models_too_small_for_the_request() {
+        let r = router_with(vec![local("small", 8_000), local("big", 128_000)]).await;
+        assert_eq!(
+            r.pick(20_000, true, &HashSet::new(), 0).unwrap().model,
+            "big"
+        );
+        let err = r.pick(500_000, true, &HashSet::new(), 0).unwrap_err();
+        assert!(err.contains("too large"));
+    }
+
+    #[tokio::test]
+    async fn reports_when_all_models_are_rate_limited() {
+        let r = router_with(vec![local("a", 32_000)]).await;
+        r.limits.lock().unwrap().insert(
+            "ollama/a".into(),
+            LimitState {
+                cooldown_until: Some(30_000),
+                ..LimitState::default()
+            },
+        );
+        let err = r.pick(1000, true, &HashSet::new(), 0).unwrap_err();
+        assert!(err.contains("next one frees up in 30s"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn too_large_skips_only_for_this_request() {
+        let r = router_with(vec![local("a", 32_000), local("b", 32_000)]).await;
+        let mut skip = HashSet::new();
+        r.after_failure(
+            &local("a", 32_000),
+            Failure::TooLarge {
+                message: "TPM".into(),
+            },
+            RateInfo::default(),
+            &mut skip,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.pick(1000, true, &skip, 0).unwrap().model, "b");
+        assert_eq!(r.pick(1000, true, &HashSet::new(), 0).unwrap().model, "a");
+    }
+
+    #[tokio::test]
+    async fn records_daily_usage() {
+        let r = router_with(vec![local("a", 32_000)]).await;
+        let usage = Usage {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+        };
+        r.after_success("ollama/a", &RateInfo::default(), usage)
+            .await;
+        r.after_success("ollama/a", &RateInfo::default(), usage)
+            .await;
+        let status = r.status().await;
+        assert_eq!(status[0].requests_today, 2);
+        assert_eq!(status[0].prompt_tokens_today, 200);
+        assert_eq!(status[0].state, "ready");
+    }
+}

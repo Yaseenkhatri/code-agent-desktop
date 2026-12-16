@@ -13,7 +13,8 @@ edition = "2024"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "code_agent_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop only needs rlib. Add "staticlib", "cdylib" back when building for mobile.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -29,8 +30,18 @@ futures-util = "0.3"
 ignore = "0.4"
 similar = "2"
 thiserror = "2"
+keyring = "4"
+regex = "1"
+tauri-plugin-dialog = "2"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 
+
+# Smaller dev builds: line numbers for our code, no debug info for dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

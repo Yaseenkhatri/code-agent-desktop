@@ -1,50 +1,131 @@
-import { useState } from "react";
-import reactLogo from "./assets/react.svg";
-import { invoke } from "@tauri-apps/api/core";
-import "./App.css";
+import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import { ChatView } from "./components/ChatView";
+import { ModelPanel } from "./components/ModelPanel";
+import { SettingsModal } from "./components/SettingsModal";
+import { useAgent } from "./hooks/useAgent";
+import { api, type ModelStatus, type Settings } from "./lib/api";
+
+const WORKSPACE_KEY = "workspace";
 
 function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
+  const [workspace, setWorkspace] = useState<string | null>(() => localStorage.getItem(WORKSPACE_KEY));
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [models, setModels] = useState<ModelStatus[]>([]);
+  const [showSettings, setShowSettings] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const agent = useAgent(workspace);
 
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await invoke("greet", { name }));
-  }
+  const loadSettings = useCallback(() => api.getSettings().then(setSettings).catch(console.error), []);
+  const loadModels = useCallback(() => api.getModelStatus().then(setModels).catch(console.error), []);
+
+  useEffect(() => {
+    loadSettings();
+    loadModels();
+    const unlisten = listen("usage:updated", () => loadModels());
+    // Cooldowns expire on their own; poll so the panel catches up.
+    const id = setInterval(loadModels, 15_000);
+    return () => {
+      unlisten.then((u) => u());
+      clearInterval(id);
+    };
+  }, [loadSettings, loadModels]);
+
+  const pickWorkspace = async () => {
+    const dir = await open({ directory: true, multiple: false, title: "Open project folder" });
+    if (typeof dir === "string" && dir !== workspace) {
+      localStorage.setItem(WORKSPACE_KEY, dir);
+      setWorkspace(dir);
+      await agent.newChat();
+    }
+  };
+
+  const refresh = async () => {
+    setRefreshing(true);
+    try {
+      await api.refreshModels();
+    } catch (e) {
+      console.error(e);
+    } finally {
+      await loadModels();
+      setRefreshing(false);
+    }
+  };
+
+  const hasKey = settings?.providers.some((p) => p.has_key) ?? false;
+  const placeholder = !workspace
+    ? "Open a project folder first"
+    : models.length === 0
+      ? "Add an API key in Settings first"
+      : "Ask the agent… e.g. “Add input validation to the signup form”";
 
   return (
-    <main className="container">
-      <h1>Welcome to Tauri + React</h1>
+    <div className="flex h-screen flex-col bg-zinc-900 text-zinc-100">
+      <header className="flex items-center gap-3 border-b border-zinc-800 px-4 py-2">
+        <span className="text-sm font-semibold">Code Agent</span>
+        <button
+          onClick={pickWorkspace}
+          className="max-w-md truncate rounded border border-zinc-700 px-2 py-1 text-left font-mono text-xs text-zinc-300 hover:bg-zinc-800"
+          title={workspace ?? undefined}
+        >
+          {workspace ?? "Open folder…"}
+        </button>
+        <div className="ml-auto flex items-center gap-2">
+          {agent.currentModel && (
+            <span className="font-mono text-xs text-zinc-500" title="Model used for the last request">
+              {agent.currentModel}
+            </span>
+          )}
+          <button
+            onClick={agent.undo}
+            disabled={agent.checkpoints === 0 || agent.busy}
+            className="rounded px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+            title="Revert the agent's last change"
+          >
+            Undo{agent.checkpoints > 0 && ` (${agent.checkpoints})`}
+          </button>
+          <button
+            onClick={agent.newChat}
+            disabled={agent.busy}
+            className="rounded px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+          >
+            New chat
+          </button>
+          <button
+            onClick={() => setShowSettings(true)}
+            className={`rounded px-2 py-1 text-xs hover:bg-zinc-800 ${hasKey ? "text-zinc-300" : "text-amber-400"}`}
+          >
+            Settings
+          </button>
+        </div>
+      </header>
 
-      <div className="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/vite.svg" className="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img src="/tauri.svg" className="logo tauri" alt="Tauri logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
-      </div>
-      <p>Click on the Tauri, Vite, and React logos to learn more.</p>
-
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
-        }}
-      >
-        <input
-          id="greet-input"
-          onChange={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
+      <div className="flex min-h-0 flex-1">
+        <ChatView
+          items={agent.items}
+          busy={agent.busy}
+          status={agent.status}
+          disabled={!workspace || models.length === 0}
+          placeholder={placeholder}
+          onSend={agent.send}
+          onCancel={agent.cancel}
+          onResolve={agent.resolveApproval}
         />
-        <button type="submit">Greet</button>
-      </form>
-      <p>{greetMsg}</p>
-    </main>
+        <ModelPanel models={models} refreshing={refreshing} onRefresh={refresh} />
+      </div>
+
+      {showSettings && settings && (
+        <SettingsModal
+          settings={settings}
+          onClose={() => setShowSettings(false)}
+          onChanged={() => {
+            loadSettings();
+            loadModels();
+          }}
+        />
+      )}
+    </div>
   );
 }
 

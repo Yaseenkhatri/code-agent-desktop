@@ -1,0 +1,88 @@
+// Typed wrappers around the Rust commands in src-tauri/src/{agent,commands}.rs.
+import { invoke } from "@tauri-apps/api/core";
+
+export type ProviderId = "groq" | "openrouter" | "openai" | "ollama";
+
+export interface ProviderInfo {
+  id: ProviderId;
+  needs_key: boolean;
+  has_key: boolean;
+  free: boolean;
+}
+
+export interface Settings {
+  providers: ProviderInfo[];
+  auto_approve_edits: boolean;
+}
+
+export interface ModelCandidate {
+  provider: ProviderId;
+  model: string;
+  context_window: number;
+  supports_tools: boolean;
+}
+
+export interface RefreshResult {
+  chain: ModelCandidate[];
+  errors: string[];
+}
+
+export type ModelState = "ready" | "cooling" | "no_key" | "auth_failed";
+
+export interface ModelStatus {
+  key: string;
+  provider: ProviderId;
+  model: string;
+  context_window: number;
+  state: ModelState;
+  cooldown_until: number | null;
+  reason: string | null;
+  active: boolean;
+  requests_today: number;
+  prompt_tokens_today: number;
+  completion_tokens_today: number;
+  failures_today: number;
+  remaining_requests: number | null;
+  remaining_tokens: number | null;
+}
+
+export interface ApprovalRequest {
+  approval_id: string;
+  kind: "edit" | "command";
+  title: string;
+  detail: string;
+}
+
+export interface RestoreReport {
+  restored: string[];
+  deleted: string[];
+}
+
+export const api = {
+  runAgentTurn: (prompt: string, workspaceDir: string) =>
+    invoke<string>("run_agent_turn", { prompt, workspaceDir }),
+  resolveApproval: (approvalId: string, approved: boolean) =>
+    invoke<void>("resolve_tool_approval", { approvalId, approved }),
+  cancel: () => invoke<void>("cancel_agent_turn"),
+  newSession: () => invoke<void>("new_session"),
+  undo: () => invoke<RestoreReport>("undo_last_change"),
+  setAutoApproveEdits: (enabled: boolean) => invoke<void>("set_auto_approve_edits", { enabled }),
+  getSettings: () => invoke<Settings>("get_settings"),
+  setApiKey: (provider: ProviderId, key: string) =>
+    invoke<RefreshResult>("set_api_key", { provider, key }),
+  refreshModels: () => invoke<RefreshResult>("refresh_models"),
+  getModelStatus: () => invoke<ModelStatus[]>("get_model_status"),
+};
+
+export const PROVIDER_LABELS: Record<ProviderId, string> = {
+  groq: "Groq",
+  openrouter: "OpenRouter",
+  openai: "OpenAI",
+  ollama: "Ollama (local)",
+};
+
+export const PROVIDER_KEY_URLS: Partial<Record<ProviderId, string>> = {
+  groq: "https://console.groq.com/keys",
+  openrouter: "https://openrouter.ai/keys",
+  openai: "https://platform.openai.com/api-keys",
+};

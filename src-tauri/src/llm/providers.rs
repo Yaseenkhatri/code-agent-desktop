@@ -1,0 +1,242 @@
+//! Provider presets and model discovery.
+//!
+//! Model names change often, so nothing is hardcoded: the free-model chain is
+//! built from each provider's live `/models` list.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Groq,
+    OpenRouter,
+    OpenAI,
+    Ollama,
+}
+
+impl Provider {
+    pub const ALL: [Provider; 4] = [
+        Provider::Groq,
+        Provider::OpenRouter,
+        Provider::OpenAI,
+        Provider::Ollama,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Provider::Groq => "groq",
+            Provider::OpenRouter => "openrouter",
+            Provider::OpenAI => "openai",
+            Provider::Ollama => "ollama",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.id() == id)
+    }
+
+    pub fn base_url(self) -> &'static str {
+        match self {
+            Provider::Groq => "https://api.groq.com/openai/v1",
+            Provider::OpenRouter => "https://openrouter.ai/api/v1",
+            Provider::OpenAI => "https://api.openai.com/v1",
+            Provider::Ollama => "http://localhost:11434/v1",
+        }
+    }
+
+    /// Ollama runs locally and needs no key.
+    pub fn needs_key(self) -> bool {
+        self != Provider::Ollama
+    }
+}
+
+/// One model the router may use.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelCandidate {
+    pub provider: Provider,
+    pub model: String,
+    pub context_window: u64,
+    pub supports_tools: bool,
+}
+
+impl ModelCandidate {
+    /// Stable key used for limit tracking and the database.
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.provider.id(), self.model)
+    }
+}
+
+/// Fetches the free, tool-capable models a provider offers right now.
+/// OpenAI is paid, so it is never added automatically.
+pub async fn discover(
+    http: &reqwest::Client,
+    provider: Provider,
+    key: Option<&str>,
+) -> Result<Vec<ModelCandidate>, String> {
+    let url = match provider {
+        Provider::Ollama => "http://localhost:11434/api/tags".to_string(),
+        Provider::OpenAI => return Ok(Vec::new()),
+        _ => format!("{}/models", provider.base_url()),
+    };
+    let mut req = http.get(&url);
+    if let Some(k) = key {
+        req = req.bearer_auth(k);
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("{} returned HTTP {}", provider.id(), resp.status()));
+    }
+    let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(parse_models(provider, &body))
+}
+
+pub fn parse_models(provider: Provider, body: &Value) -> Vec<ModelCandidate> {
+    let empty = Vec::new();
+    match provider {
+        Provider::OpenRouter => {
+            let mut models: Vec<ModelCandidate> = body["data"]
+                .as_array()
+                .unwrap_or(&empty)
+                .iter()
+                .filter(|m| is_openrouter_free(m) && has_tools_param(m))
+                .filter_map(|m| {
+                    Some(ModelCandidate {
+                        provider,
+                        model: m["id"].as_str()?.to_string(),
+                        context_window: m["context_length"].as_u64().unwrap_or(8192),
+                        supports_tools: true,
+                    })
+                })
+                .collect();
+            models.sort_by_key(|m| std::cmp::Reverse(m.context_window));
+            models
+        }
+        Provider::Groq => body["data"]
+            .as_array()
+            .unwrap_or(&empty)
+            .iter()
+            .filter(|m| m["active"].as_bool().unwrap_or(true))
+            .filter_map(|m| {
+                let id = m["id"].as_str()?;
+                is_chat_model(id).then(|| ModelCandidate {
+                    provider,
+                    model: id.to_string(),
+                    context_window: m["context_window"].as_u64().unwrap_or(8192),
+                    supports_tools: true,
+                })
+            })
+            .collect(),
+        Provider::Ollama => body["models"]
+            .as_array()
+            .unwrap_or(&empty)
+            .iter()
+            .filter_map(|m| {
+                let id = m["name"].as_str()?;
+                is_chat_model(id).then(|| ModelCandidate {
+                    provider,
+                    model: id.to_string(),
+                    context_window: 8192,
+                    supports_tools: true,
+                })
+            })
+            .collect(),
+        Provider::OpenAI => Vec::new(),
+    }
+}
+
+fn is_openrouter_free(m: &Value) -> bool {
+    let id = m["id"].as_str().unwrap_or_default();
+    let price_zero = |field: &str| {
+        m["pricing"][field]
+            .as_str()
+            .and_then(|p| p.parse::<f64>().ok())
+            .is_some_and(|p| p == 0.0)
+    };
+    id.ends_with(":free") || (price_zero("prompt") && price_zero("completion"))
+}
+
+fn has_tools_param(m: &Value) -> bool {
+    m["supported_parameters"]
+        .as_array()
+        .is_some_and(|ps| ps.iter().any(|p| p.as_str() == Some("tools")))
+}
+
+/// Filters out speech, embedding, moderation and image models.
+fn is_chat_model(id: &str) -> bool {
+    let id = id.to_lowercase();
+    ![
+        "whisper", "tts", "embed", "guard", "playai", "orpheus", "vision", "image",
+    ]
+    .iter()
+    .any(|bad| id.contains(bad))
+}
+
+/// Default chain order: Groq (fast, generous free tier), then OpenRouter free
+/// models (largest context first), then local Ollama.
+pub fn build_chain(mut discovered: Vec<ModelCandidate>, max: usize) -> Vec<ModelCandidate> {
+    let rank = |p: Provider| match p {
+        Provider::Groq => 0,
+        Provider::OpenRouter => 1,
+        Provider::Ollama => 2,
+        Provider::OpenAI => 3,
+    };
+    discovered.sort_by_key(|c| rank(c.provider)); // stable: keeps per-provider order
+    discovered.truncate(max);
+    discovered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn openrouter_keeps_only_free_tool_models() {
+        let body = json!({"data": [
+            {"id": "a/model:free", "context_length": 32000, "supported_parameters": ["tools"],
+             "pricing": {"prompt": "0", "completion": "0"}},
+            {"id": "b/paid", "context_length": 128000, "supported_parameters": ["tools"],
+             "pricing": {"prompt": "0.000001", "completion": "0.000002"}},
+            {"id": "c/free-no-tools:free", "context_length": 64000, "supported_parameters": [],
+             "pricing": {"prompt": "0", "completion": "0"}},
+            {"id": "d/big:free", "context_length": 128000, "supported_parameters": ["tools", "temperature"],
+             "pricing": {"prompt": "0", "completion": "0"}}
+        ]});
+        let models = parse_models(Provider::OpenRouter, &body);
+        let ids: Vec<&str> = models.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(ids, ["d/big:free", "a/model:free"]);
+    }
+
+    #[test]
+    fn groq_skips_non_chat_models() {
+        let body = json!({"data": [
+            {"id": "llama-big", "context_window": 131072, "active": true},
+            {"id": "whisper-large-v3", "context_window": 448, "active": true},
+            {"id": "old-model", "context_window": 8192, "active": false}
+        ]});
+        let models = parse_models(Provider::Groq, &body);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].context_window, 131072);
+    }
+
+    #[test]
+    fn chain_puts_groq_first() {
+        let c = |p, m: &str| ModelCandidate {
+            provider: p,
+            model: m.into(),
+            context_window: 8192,
+            supports_tools: true,
+        };
+        let chain = build_chain(
+            vec![
+                c(Provider::Ollama, "o"),
+                c(Provider::OpenRouter, "r"),
+                c(Provider::Groq, "g"),
+            ],
+            10,
+        );
+        let order: Vec<&str> = chain.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(order, ["g", "r", "o"]);
+    }
+}

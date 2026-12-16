@@ -6,7 +6,7 @@ Thanks for helping. This file covers **how changes get into the project**. For s
 1. Branch off `staging`: `git checkout staging && git pull && git checkout -b feat/short-name`
 2. Make one focused change, with tests.
 3. Run the checks (below), then push and open a pull request **into `staging`**.
-4. Get one approval and green CI, then squash-merge.
+4. Get the maintainer's approval and green CI; the maintainer squash-merges.
 
 Never push directly to `main` or `staging`. Both are protected, so GitHub will refuse.
 
@@ -17,7 +17,7 @@ Never push directly to `main` or `staging`. Both are protected, so GitHub will r
 | Branch | Purpose | Who merges into it |
 |---|---|---|
 | `main` | Released code. Every release is a tag on `main`. | Maintainers only, from `staging` (or a hotfix) |
-| `staging` | Integration branch: the next release, tested together. **Default target for all PRs.** | Anyone, through an approved PR |
+| `staging` | Integration branch and **default branch**: the next release, tested together. Target for all PRs. | The maintainer, through an approved PR |
 | `feat/…`, `fix/…` etc. | Your work. One branch per change. | You |
 
 ```text
@@ -86,8 +86,8 @@ For UI or agent-loop changes, also try it in `npm run tauri dev` against a small
 4. **Fill in the template:** what changed, why, how you tested it, screenshots for UI changes.
 5. **Tests:** new logic needs unit tests. Bug fixes need a test that fails without the fix.
 6. **CI must be green.** Clippy fails on any warning.
-7. **One approval** from another contributor is required. You can't approve your own PR.
-8. **Squash and merge** feature PRs. The branch is deleted automatically after merge.
+7. **Maintainer approval** is required: [`.github/CODEOWNERS`](.github/CODEOWNERS) lists who must approve. Other contributors are welcome to review too, but their approval alone doesn't unlock merging.
+8. **The maintainer merges**, using squash and merge for feature PRs. The branch is deleted automatically after merge.
 9. Mark work in progress as a **draft PR**.
 
 ### Reviewing

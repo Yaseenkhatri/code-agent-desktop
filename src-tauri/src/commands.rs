@@ -6,7 +6,7 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::agent::AgentState;
-use crate::llm::providers::Provider;
+use crate::llm::providers::{self, Provider};
 use crate::llm::router::{ModelRouter, ModelStatus, RefreshResult};
 
 #[derive(Serialize)]
@@ -40,16 +40,40 @@ pub fn get_settings(router: State<'_, ModelRouter>, agent: State<'_, AgentState>
     }
 }
 
-/// Saves (or, with an empty key, removes) a provider key, then rebuilds the model chain.
+#[derive(Serialize)]
+pub struct AddKeyResult {
+    provider: &'static str,
+    /// True when this replaced a key already saved for the same provider.
+    replaced: bool,
+    refresh: RefreshResult,
+}
+
+/// Saves a pasted key of any supported provider: the provider is detected
+/// from the key itself, then the model chain is rebuilt.
 #[tauri::command]
-pub async fn set_api_key(
-    provider: String,
+pub async fn add_api_key(
     key: String,
+    router: State<'_, ModelRouter>,
+) -> Result<AddKeyResult, String> {
+    let provider = providers::identify_key(router.http(), &key).await?;
+    let replaced = router.keys.get(provider).is_some();
+    router.keys.set(provider, &key)?;
+    router.clear_auth_failure(provider);
+    Ok(AddKeyResult {
+        provider: provider.id(),
+        replaced,
+        refresh: router.refresh_models().await?,
+    })
+}
+
+/// Deletes a provider's saved key, then rebuilds the model chain.
+#[tauri::command]
+pub async fn remove_api_key(
+    provider: String,
     router: State<'_, ModelRouter>,
 ) -> Result<RefreshResult, String> {
     let provider = Provider::from_id(&provider).ok_or("unknown provider")?;
-    router.keys.set(provider, &key)?;
-    router.clear_auth_failure(provider);
+    router.keys.set(provider, "")?;
     router.refresh_models().await
 }
 

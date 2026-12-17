@@ -8,27 +8,48 @@ interface Props {
   onChanged: () => void;
 }
 
+/** Free tiers worth suggesting when the user has no key yet. */
+const FREE_KEY_SOURCES: ProviderId[] = ["groq", "openrouter"];
+
 export function SettingsModal({ settings, onClose, onChanged }: Props) {
-  const [drafts, setDrafts] = useState<Partial<Record<ProviderId, string>>>({});
-  const [saving, setSaving] = useState<ProviderId | null>(null);
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
 
-  const save = async (provider: ProviderId, key: string) => {
-    setSaving(provider);
+  const saved = settings.providers.filter((p) => p.needs_key && p.has_key);
+
+  const describe = (chainLength: number, errors: string[]) =>
+    errors.length ? ` Some providers could not be reached: ${errors.join("; ")}` : ` ${chainLength} free models available.`;
+
+  const add = async () => {
+    setBusy(true);
     setMessage(null);
     try {
-      const result = await api.setApiKey(provider, key);
-      setDrafts((d) => ({ ...d, [provider]: "" }));
-      setMessage(
-        result.errors.length
-          ? { text: result.errors.join("; "), error: true }
-          : { text: `Saved. ${result.chain.length} free models available.`, error: false },
-      );
+      const r = await api.addApiKey(draft);
+      setDraft("");
+      const label = PROVIDER_LABELS[r.provider];
+      const what = r.replaced ? `Replaced your ${label} key.` : `Added a ${label} key.`;
+      const paid = r.provider === "openai" ? " OpenAI is paid, so it is not used automatically." : "";
+      setMessage({ text: what + paid + describe(r.refresh.chain.length, r.refresh.errors), error: r.refresh.errors.length > 0 });
       onChanged();
     } catch (e) {
       setMessage({ text: String(e), error: true });
     } finally {
-      setSaving(null);
+      setBusy(false);
+    }
+  };
+
+  const remove = async (provider: ProviderId) => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const r = await api.removeApiKey(provider);
+      setMessage({ text: `Removed your ${PROVIDER_LABELS[provider]} key.` + describe(r.chain.length, r.errors), error: false });
+      onChanged();
+    } catch (e) {
+      setMessage({ text: String(e), error: true });
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -52,66 +73,74 @@ export function SettingsModal({ settings, onClose, onChanged }: Props) {
 
         <h3 className="mb-1 text-sm font-medium text-zinc-300">API keys</h3>
         <p className="mb-3 text-xs text-zinc-500">
-          Keys are stored in your OS keychain. Groq and OpenRouter both have free tiers; add both so the agent
-          can switch when one hits its limit.
+          Paste any supported key: the app detects which provider it belongs to. Keys are stored in your OS
+          keychain. Adding more than one lets the agent switch when one hits its limit.
         </p>
 
-        <div className="space-y-3">
-          {settings.providers
-            .filter((p) => p.needs_key)
-            .map((p) => {
-              const url = PROVIDER_KEY_URLS[p.id];
-              return (
-                <div key={p.id}>
-                  <div className="mb-1 flex items-center justify-between text-xs">
-                    <span className="text-zinc-300">
-                      {PROVIDER_LABELS[p.id]}
-                      {!p.free && <span className="ml-1 text-zinc-500">(paid, not used automatically)</span>}
-                    </span>
-                    <span className="flex gap-3">
-                      {p.has_key && <span className="text-emerald-400">Key saved</span>}
-                      {url && (
-                        <button onClick={() => openUrl(url)} className="text-sky-400 hover:underline">
-                          Get a key
-                        </button>
-                      )}
-                    </span>
-                  </div>
-                  <div className="flex gap-2">
-                    <input
-                      type="password"
-                      value={drafts[p.id] ?? ""}
-                      onChange={(e) => setDrafts((d) => ({ ...d, [p.id]: e.target.value }))}
-                      placeholder={p.has_key ? "Enter a new key to replace it" : "Paste API key"}
-                      className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-sky-600"
-                    />
-                    <button
-                      onClick={() => save(p.id, drafts[p.id] ?? "")}
-                      disabled={saving !== null || !(drafts[p.id] ?? "").trim()}
-                      className="rounded bg-sky-600 px-3 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-40"
-                    >
-                      {saving === p.id ? "Saving…" : "Save"}
-                    </button>
-                    {p.has_key && (
-                      <button
-                        onClick={() => save(p.id, "")}
-                        disabled={saving !== null}
-                        className="rounded px-2 text-xs text-zinc-400 hover:bg-zinc-800"
-                      >
-                        Remove
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-        </div>
+        <form
+          className="flex gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (draft.trim() && !busy) add();
+          }}
+        >
+          <input
+            type="password"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder="Paste an API key"
+            className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-sky-600"
+          />
+          <button
+            type="submit"
+            disabled={busy || !draft.trim()}
+            className="rounded bg-sky-600 px-3 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+          >
+            {busy ? "Checking…" : "Add key"}
+          </button>
+        </form>
+
+        {saved.length > 0 && (
+          <ul className="mt-3 divide-y divide-zinc-800 rounded border border-zinc-800">
+            {saved.map((p, i) => (
+              <li key={p.id} className="flex items-center justify-between px-3 py-2 text-xs">
+                <span className="text-zinc-300">
+                  Key {i + 1} · {PROVIDER_LABELS[p.id]}
+                  {p.free ? (
+                    <span className="ml-2 text-emerald-400">free tier</span>
+                  ) : (
+                    <span className="ml-2 text-amber-400">paid, not used automatically</span>
+                  )}
+                </span>
+                <button
+                  onClick={() => remove(p.id)}
+                  disabled={busy}
+                  className="rounded px-2 py-0.5 text-zinc-400 hover:bg-zinc-800 disabled:opacity-40"
+                >
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+
         <p className="mt-3 text-xs text-zinc-500">
-          Ollama needs no key: if it is running locally, its models are added when you refresh.
+          No key yet? Get a free one:{" "}
+          {FREE_KEY_SOURCES.map((id, i) => (
+            <span key={id}>
+              {i > 0 && " or "}
+              <button onClick={() => openUrl(PROVIDER_KEY_URLS[id]!)} className="text-sky-400 hover:underline">
+                {PROVIDER_LABELS[id]}
+              </button>
+            </span>
+          ))}
+          . Ollama needs no key: if it is running locally, its models are added automatically.
         </p>
 
         {message && (
-          <div className={`mt-3 rounded px-3 py-2 text-xs ${message.error ? "bg-red-950/50 text-red-300" : "bg-emerald-950/40 text-emerald-300"}`}>
+          <div
+            className={`mt-3 rounded px-3 py-2 text-xs ${message.error ? "bg-red-950/50 text-red-300" : "bg-emerald-950/40 text-emerald-300"}`}
+          >
             {message.text}
           </div>
         )}

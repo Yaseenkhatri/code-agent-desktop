@@ -19,6 +19,8 @@ pub struct Completion {
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<Usage>,
     pub rate: RateInfo,
+    /// Tool calls a text-mode model wrote but that could not be read.
+    pub tool_errors: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -236,6 +238,7 @@ impl Accumulator {
             tool_calls: self.calls,
             usage: self.usage,
             rate,
+            tool_errors: Vec::new(),
         }
     }
 }

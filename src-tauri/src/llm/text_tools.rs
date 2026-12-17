@@ -14,10 +14,12 @@
 //! block or a reply that is nothing but the JSON object, but only when the
 //! name is a known tool, so ordinary JSON in an answer is never run.
 
+use std::collections::HashMap;
+
 use regex::Regex;
 use serde_json::Value;
 
-use super::{FunctionCall, ToolCall};
+use super::{FunctionCall, Message, ToolCall};
 use crate::agent::repair_json;
 
 /// What a model's text reply contained.
@@ -155,6 +157,175 @@ fn push_call(calls: &mut Vec<ToolCall>, name: String, arguments: String) {
     });
 }
 
+/// Names of the tools in an OpenAI-style `tools` array.
+pub fn tool_names(tools: &Value) -> Vec<&str> {
+    tools
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect()
+}
+
+/// Explains the tools and the `<tool_call>` format to a model that has no
+/// native tool support. Built from the same definitions the native API gets.
+pub fn instructions(tools: &Value) -> String {
+    let mut out = String::from(
+        "# Tools\n\
+         You can call tools. To call one, write a block exactly like this:\n\
+         <tool_call>\n\
+         {\"name\": \"read_file\", \"arguments\": {\"path\": \"src/main.rs\"}}\n\
+         </tool_call>\n\
+         Rules:\n\
+         - The block holds one JSON object with \"name\" and \"arguments\". Use double quotes.\n\
+         - You may write one short sentence before the block. Write nothing after it.\n\
+         - You may write several blocks to call several tools.\n\
+         - Results come back in <tool_result> blocks. Wait for them; never write them yourself.\n\
+         - When the task is done, reply normally with no <tool_call> block.\n\
+         \n\
+         Available tools:\n",
+    );
+    for t in tools.as_array().into_iter().flatten() {
+        let f = &t["function"];
+        let Some(name) = f["name"].as_str() else {
+            continue;
+        };
+        out.push_str(&format!(
+            "\n## {name}\n{}\n",
+            f["description"].as_str().unwrap_or_default()
+        ));
+        let required: Vec<&str> = f["parameters"]["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let props = f["parameters"]["properties"].as_object();
+        if props.is_none_or(|p| p.is_empty()) {
+            out.push_str("Arguments: none ({}).\n");
+            continue;
+        }
+        out.push_str("Arguments:\n");
+        for (arg, spec) in props.into_iter().flatten() {
+            let kind = spec["type"].as_str().unwrap_or("string");
+            let need = if required.contains(&arg.as_str()) {
+                "required"
+            } else {
+                "optional"
+            };
+            out.push_str(&format!("- {arg} ({kind}, {need})"));
+            if let Some(d) = spec["description"].as_str() {
+                out.push_str(&format!(": {d}"));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Rewrites a conversation for a model without native tools: the tool
+/// instructions join the system prompt, earlier tool calls become
+/// `<tool_call>` text, and tool results become `<tool_result>` user
+/// messages. The conversation itself keeps the native form, so the router
+/// can still switch to a tool-capable model mid-task.
+pub fn to_text_messages(messages: &[Message], tools: &Value) -> Vec<Message> {
+    let mut names: HashMap<&str, &str> = HashMap::new();
+    let mut out: Vec<Message> = Vec::with_capacity(messages.len() + 1);
+    let guide = instructions(tools);
+
+    if messages.first().is_none_or(|m| m.role != "system") {
+        out.push(Message::system(guide.clone()));
+    }
+    for m in messages {
+        match m.role.as_str() {
+            "system" if out.is_empty() => {
+                let base = m.content.as_deref().unwrap_or_default();
+                out.push(Message::system(format!("{base}\n\n{guide}")));
+            }
+            "assistant" if m.tool_calls.is_some() => {
+                let mut text = m.content.clone().unwrap_or_default();
+                for c in m.tool_calls.iter().flatten() {
+                    names.insert(&c.id, &c.function.name);
+                    let args: Value = repair_json(&c.function.arguments)
+                        .unwrap_or_else(|_| Value::String(c.function.arguments.clone()));
+                    let call = serde_json::json!({ "name": c.function.name, "arguments": args });
+                    text.push_str(&format!("\n<tool_call>\n{call}\n</tool_call>"));
+                }
+                out.push(Message::assistant(text.trim_start()));
+            }
+            "tool" => {
+                let id = m.tool_call_id.as_deref().unwrap_or_default();
+                let name = names.get(id).copied().unwrap_or("tool");
+                let block = format!(
+                    "<tool_result name=\"{name}\">\n{}\n</tool_result>",
+                    m.content.as_deref().unwrap_or_default()
+                );
+                // Results of one turn's calls go back as a single message.
+                match out.last_mut() {
+                    Some(last)
+                        if last.role == "user"
+                            && last
+                                .content
+                                .as_deref()
+                                .is_some_and(|c| c.starts_with("<tool_result")) =>
+                    {
+                        let joined = format!("{}\n{block}", last.content.as_deref().unwrap_or(""));
+                        last.content = Some(joined);
+                    }
+                    _ => out.push(Message::user(block)),
+                }
+            }
+            _ => out.push(m.clone()),
+        }
+    }
+    out
+}
+
+/// Hides `<tool_call>` blocks from the live chat while a text-mode reply
+/// streams in. Everything from the first `<tool_call>` on is held back; a
+/// tail that might be the start of the tag waits for the next token.
+#[derive(Debug, Default)]
+pub struct StreamFilter {
+    pending: String,
+    hiding: bool,
+}
+
+const OPEN_TAG: &str = "<tool_call>";
+
+impl StreamFilter {
+    /// Adds a token; returns the text that is safe to show now.
+    pub fn push(&mut self, token: &str) -> String {
+        if self.hiding {
+            return String::new();
+        }
+        self.pending.push_str(token);
+        if let Some(i) = self.pending.find(OPEN_TAG) {
+            self.hiding = true;
+            let shown = self.pending[..i].to_string();
+            self.pending.clear();
+            return shown;
+        }
+        // Keep back the longest tail that could still grow into the tag.
+        let keep = (1..OPEN_TAG.len())
+            .rev()
+            .find(|&n| self.pending.ends_with(&OPEN_TAG[..n]))
+            .unwrap_or(0);
+        let split = self.pending.len() - keep;
+        let shown = self.pending[..split].to_string();
+        self.pending.drain(..split);
+        shown
+    }
+
+    /// Text still held back when the stream ends without a tool call.
+    pub fn finish(&mut self) -> String {
+        if self.hiding {
+            String::new()
+        } else {
+            std::mem::take(&mut self.pending)
+        }
+    }
+}
+
 fn shorten(s: &str) -> String {
     const MAX: usize = 120;
     match s.char_indices().nth(MAX) {
@@ -281,5 +452,116 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    fn sample_tools() -> Value {
+        json!([
+            {"type": "function", "function": {
+                "name": "read_file", "description": "Read a file.",
+                "parameters": {"type": "object",
+                    "properties": {"path": {"type": "string", "description": "File path."},
+                                   "start_line": {"type": "integer"}},
+                    "required": ["path"]}}},
+            {"type": "function", "function": {
+                "name": "list_files", "description": "List files.",
+                "parameters": {"type": "object", "properties": {}, "required": []}}}
+        ])
+    }
+
+    #[test]
+    fn instructions_list_tools_and_arguments() {
+        let text = instructions(&sample_tools());
+        assert!(text.contains("<tool_call>"));
+        assert!(text.contains("## read_file\nRead a file."));
+        assert!(text.contains("- path (string, required): File path."));
+        assert!(text.contains("- start_line (integer, optional)"));
+        assert!(text.contains("## list_files\nList files.\nArguments: none ({})."));
+        assert_eq!(tool_names(&sample_tools()), ["read_file", "list_files"]);
+    }
+
+    #[test]
+    fn converts_native_history_to_text() {
+        let call = |id: &str, name: &str, args: &str| ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: args.into(),
+            },
+        };
+        let history = vec![
+            Message::system("You are a coding agent."),
+            Message::user("Fix main."),
+            Message {
+                role: "assistant".into(),
+                content: Some("Looking.".into()),
+                tool_calls: Some(vec![
+                    call("c1", "read_file", r#"{"path":"main.rs"}"#),
+                    call("c2", "list_files", "{}"),
+                ]),
+                tool_call_id: None,
+            },
+            Message::tool_result("c1", "1: fn main() {}"),
+            Message::tool_result("c2", "main.rs"),
+        ];
+        let out = to_text_messages(&history, &sample_tools());
+        assert_eq!(out.len(), 4);
+        let system = out[0].content.as_deref().unwrap();
+        assert!(system.starts_with("You are a coding agent.\n\n# Tools"));
+        assert_eq!(out[1], Message::user("Fix main."));
+        assert_eq!(out[2].role, "assistant");
+        assert!(out[2].tool_calls.is_none());
+        let said = out[2].content.as_deref().unwrap();
+        assert!(said.starts_with("Looking.\n<tool_call>\n"));
+        // Round trip: the text form parses back to the same calls.
+        let back = parse_text_tool_calls(said, TOOLS);
+        assert_eq!(back.calls.len(), 2);
+        assert_eq!(args(&back.calls[0]), json!({"path": "main.rs"}));
+        assert_eq!(out[3].role, "user");
+        assert_eq!(
+            out[3].content.as_deref().unwrap(),
+            "<tool_result name=\"read_file\">\n1: fn main() {}\n</tool_result>\n\
+             <tool_result name=\"list_files\">\nmain.rs\n</tool_result>"
+        );
+        assert!(
+            out.iter()
+                .all(|m| m.role != "tool" && m.tool_call_id.is_none())
+        );
+    }
+
+    #[test]
+    fn adds_system_message_when_missing() {
+        let out = to_text_messages(&[Message::user("hi")], &sample_tools());
+        assert_eq!(out[0].role, "system");
+        assert!(out[0].content.as_deref().unwrap().starts_with("# Tools"));
+        assert_eq!(out[1], Message::user("hi"));
+    }
+
+    #[test]
+    fn stream_filter_hides_tool_calls_split_across_tokens() {
+        let mut f = StreamFilter::default();
+        let mut shown = String::new();
+        for t in [
+            "Let me ",
+            "check.\n<to",
+            "ol_c",
+            "all>\n{\"name\"",
+            ": \"x\"}</tool_call>",
+        ] {
+            shown.push_str(&f.push(t));
+        }
+        shown.push_str(&f.finish());
+        assert_eq!(shown, "Let me check.\n");
+    }
+
+    #[test]
+    fn stream_filter_releases_lookalike_text() {
+        let mut f = StreamFilter::default();
+        let mut shown = String::new();
+        for t in ["a < b and <to", "do> list, ends with <"] {
+            shown.push_str(&f.push(t));
+        }
+        shown.push_str(&f.finish());
+        assert_eq!(shown, "a < b and <todo> list, ends with <");
     }
 }

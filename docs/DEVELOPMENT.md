@@ -60,7 +60,7 @@ npm run tauri dev
 The first Rust build compiles about 400 crates and takes 5–15 minutes. Later builds take seconds.
 
 Then in the app:
-1. **Settings** → paste a free key from [Groq](https://console.groq.com/keys) and/or [OpenRouter](https://openrouter.ai/keys) → **Save**. Add both so the router has somewhere to switch to.
+1. **Settings** → paste a free key from [Groq](https://console.groq.com/keys) and/or [OpenRouter](https://openrouter.ai/keys) → **Add key**. The app detects the provider from the key. Add both so the router has somewhere to switch to.
 2. **Open folder…** → pick a small test project (not this repo while you're changing it).
 3. Ask for a change and approve the diff.
 
@@ -188,7 +188,7 @@ To reset the app, close it and delete that folder. Keys stay in the keychain unt
 Keep the tool count small: every extra tool lowers small-model accuracy.
 
 ### Add a provider
-1. Add a variant to `Provider` in `llm/providers.rs` (id, base URL, `needs_key`).
+1. Add a variant to `Provider` in `llm/providers.rs` (id, label, base URL, `needs_key`), plus its key prefix in `detect_from_prefix()` and its key-check URL in `check_key()`.
 2. Handle its model list in `discover()` / `parse_models()`, with a test using a sample response.
 3. If its rate-limit headers differ, extend `parse_headers()` in `llm/ratelimit.rs`, with a test.
 4. Add its label and key URL in `src/lib/api.ts`.

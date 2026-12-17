@@ -45,6 +45,15 @@ impl Provider {
         }
     }
 
+    pub fn label(self) -> &'static str {
+        match self {
+            Provider::Groq => "Groq",
+            Provider::OpenRouter => "OpenRouter",
+            Provider::OpenAI => "OpenAI",
+            Provider::Ollama => "Ollama",
+        }
+    }
+
     /// Ollama runs locally and needs no key.
     pub fn needs_key(self) -> bool {
         self != Provider::Ollama
@@ -172,6 +181,86 @@ fn is_chat_model(id: &str) -> bool {
     .any(|bad| id.contains(bad))
 }
 
+/// Guesses a key's provider from its prefix. `sk-or-` must be checked before
+/// the plain `sk-` that OpenAI uses.
+pub fn detect_from_prefix(key: &str) -> Option<Provider> {
+    let key = key.trim();
+    if key.starts_with("gsk_") {
+        Some(Provider::Groq)
+    } else if key.starts_with("sk-or-") {
+        Some(Provider::OpenRouter)
+    } else if key.starts_with("sk-") {
+        Some(Provider::OpenAI)
+    } else {
+        None
+    }
+}
+
+/// Result of testing a key against one provider.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyCheck {
+    Valid,
+    Rejected,
+    /// Network error or unexpected status: the key could not be judged.
+    Unknown(String),
+}
+
+/// Tests a key with a cheap authenticated request. OpenRouter's `/models` is
+/// public, so it is checked with `/key` instead.
+pub async fn check_key(http: &reqwest::Client, provider: Provider, key: &str) -> KeyCheck {
+    let url = match provider {
+        Provider::Ollama => return KeyCheck::Valid,
+        Provider::OpenRouter => format!("{}/key", provider.base_url()),
+        _ => format!("{}/models", provider.base_url()),
+    };
+    match http.get(&url).bearer_auth(key.trim()).send().await {
+        Ok(r) if r.status().is_success() => KeyCheck::Valid,
+        Ok(r) if matches!(r.status().as_u16(), 401 | 403) => KeyCheck::Rejected,
+        Ok(r) => KeyCheck::Unknown(format!("HTTP {}", r.status())),
+        Err(e) => KeyCheck::Unknown(e.to_string()),
+    }
+}
+
+/// Works out which provider a pasted key belongs to. A recognised prefix is
+/// confirmed with one request; an unknown prefix is tried against every
+/// provider that takes a key.
+pub async fn identify_key(http: &reqwest::Client, key: &str) -> Result<Provider, String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("Paste a key first.".into());
+    }
+    if let Some(provider) = detect_from_prefix(key) {
+        return match check_key(http, provider, key).await {
+            KeyCheck::Rejected => Err(format!(
+                "This looks like a {} key, but {} rejected it. Check that it was copied in full.",
+                provider.label(),
+                provider.label()
+            )),
+            // Offline or a provider hiccup: trust the prefix.
+            KeyCheck::Valid | KeyCheck::Unknown(_) => Ok(provider),
+        };
+    }
+    let candidates: Vec<Provider> = Provider::ALL
+        .into_iter()
+        .filter(|p| p.needs_key())
+        .collect();
+    let checks =
+        futures_util::future::join_all(candidates.iter().map(|&p| check_key(http, p, key))).await;
+    if let Some((&provider, _)) = candidates
+        .iter()
+        .zip(&checks)
+        .find(|(_, c)| **c == KeyCheck::Valid)
+    {
+        return Ok(provider);
+    }
+    if checks.iter().any(|c| matches!(c, KeyCheck::Unknown(_))) {
+        return Err(
+            "Couldn't verify this key: check your internet connection and try again.".into(),
+        );
+    }
+    Err("No supported provider accepted this key. Supported: Groq, OpenRouter, OpenAI.".into())
+}
+
 /// Default chain order: Groq (fast, generous free tier), then OpenRouter free
 /// models (largest context first), then local Ollama.
 pub fn build_chain(mut discovered: Vec<ModelCandidate>, max: usize) -> Vec<ModelCandidate> {
@@ -190,6 +279,19 @@ pub fn build_chain(mut discovered: Vec<ModelCandidate>, max: usize) -> Vec<Model
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn detects_provider_from_key_prefix() {
+        assert_eq!(detect_from_prefix("gsk_abc123"), Some(Provider::Groq));
+        assert_eq!(
+            detect_from_prefix("  sk-or-v1-abc "),
+            Some(Provider::OpenRouter)
+        );
+        assert_eq!(detect_from_prefix("sk-proj-abc"), Some(Provider::OpenAI));
+        assert_eq!(detect_from_prefix("sk-abc"), Some(Provider::OpenAI));
+        assert_eq!(detect_from_prefix("xai-abc"), None);
+        assert_eq!(detect_from_prefix(""), None);
+    }
 
     #[test]
     fn openrouter_keeps_only_free_tool_models() {

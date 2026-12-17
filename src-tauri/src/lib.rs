@@ -32,7 +32,8 @@ pub fn run() {
             agent::set_auto_approve_edits,
             agent::undo_last_change,
             commands::get_settings,
-            commands::set_api_key,
+            commands::add_api_key,
+            commands::remove_api_key,
             commands::refresh_models,
             commands::get_model_status,
         ])

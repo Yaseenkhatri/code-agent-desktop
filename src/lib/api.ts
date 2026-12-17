@@ -27,6 +27,12 @@ export interface RefreshResult {
   errors: string[];
 }
 
+export interface AddKeyResult {
+  provider: ProviderId;
+  replaced: boolean;
+  refresh: RefreshResult;
+}
+
 export type ModelState = "ready" | "cooling" | "no_key" | "auth_failed";
 
 export interface ModelStatus {
@@ -68,8 +74,8 @@ export const api = {
   undo: () => invoke<RestoreReport>("undo_last_change"),
   setAutoApproveEdits: (enabled: boolean) => invoke<void>("set_auto_approve_edits", { enabled }),
   getSettings: () => invoke<Settings>("get_settings"),
-  setApiKey: (provider: ProviderId, key: string) =>
-    invoke<RefreshResult>("set_api_key", { provider, key }),
+  addApiKey: (key: string) => invoke<AddKeyResult>("add_api_key", { key }),
+  removeApiKey: (provider: ProviderId) => invoke<RefreshResult>("remove_api_key", { provider }),
   refreshModels: () => invoke<RefreshResult>("refresh_models"),
   getModelStatus: () => invoke<ModelStatus[]>("get_model_status"),
 };

@@ -114,6 +114,10 @@ impl ModelRouter {
         })
     }
 
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     pub fn chain(&self) -> Vec<ModelCandidate> {
         self.chain.read().expect("chain lock").clone()
     }

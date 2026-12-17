@@ -36,7 +36,8 @@ code-agent-desktop/
     │   ├── client.rs                # OpenAI-compatible SSE streaming client
     │   ├── providers.rs             # Provider presets, free-model discovery, chain order
     │   ├── ratelimit.rs             # Rate-limit header parsing, failure classification
-    │   └── router.rs                # Free-model router: pick, switch, cooldowns, usage
+    │   ├── router.rs                # Free-model router: pick, switch, cooldowns, usage
+    │   └── text_tools.rs            # Parses tool calls written as plain text (models without native tools)
     └── tools/
         ├── fs_tools.rs              # Path guard, list, read, search, unified diff
         ├── edit.rs                  # Search/replace edit engine

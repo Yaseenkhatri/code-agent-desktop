@@ -6,6 +6,7 @@ pub mod client;
 pub mod providers;
 pub mod ratelimit;
 pub mod router;
+pub mod text_tools;
 
 use serde::{Deserialize, Serialize};
 

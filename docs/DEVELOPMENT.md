@@ -140,7 +140,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 
 **Building the chain** (`refresh_models`, runs when a key is saved or Refresh is clicked):
 - Groq: every chat model from `GET /models` (speech, embedding and guard models are filtered out).
-- OpenRouter: models that are free (`:free` or zero price) **and** support tools, largest context first.
+- OpenRouter: models that are free (`:free` or zero price). Those with native tool support come first, largest context first; then up to 5 without it (16k context or more), which run in **text mode**.
 - Ollama: local models from `http://localhost:11434/api/tags`, if Ollama is running.
 - OpenAI is paid and is never added automatically.
 - Order: Groq → OpenRouter → Ollama, max 15 models. Model names are never hardcoded; they change too often.
@@ -148,8 +148,9 @@ cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 **Picking a model** for each request: the first model in the chain that
 1. has a key (or is Ollama),
 2. is not cooling down,
-3. has a context window big enough for the estimated request size (characters ÷ 4, plus 2048 for the reply),
-4. supports tools.
+3. has a context window big enough for the estimated request size (characters ÷ 4, plus 2048 for the reply).
+
+**Text mode** (`llm/text_tools.rs`): a model without native tool support gets the tools as instructions in the system prompt and writes `<tool_call>` blocks, which the router parses back into tool calls. Tool-call text is hidden from the chat while streaming, and unreadable calls are sent back to the model to retry. The model panel labels these models "text mode".
 
 **When a request fails** (`llm/ratelimit.rs` classifies it):
 | Failure | Example | What happens |
@@ -229,7 +230,6 @@ Add `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` statements to `S
 - Reorder or disable models in the chain from the UI
 - Reopen past chats (messages are already saved)
 - Show token and rate-limit warnings before a request is sent
-- Text-based tool-call fallback for free models without native tool support
 - Code signing for Windows and macOS installers
 
 **Later (v2):** MCP client support (`mcp.rs` is a placeholder).

@@ -52,6 +52,8 @@ pub struct ModelStatus {
     pub provider: Provider,
     pub model: String,
     pub context_window: u64,
+    /// False for models that run tools in text mode.
+    pub supports_tools: bool,
     /// "ready" | "cooling" | "no_key" | "auth_failed"
     pub state: &'static str,
     pub cooldown_until: Option<i64>,
@@ -401,6 +403,7 @@ impl ModelRouter {
                     provider: c.provider,
                     model: c.model,
                     context_window: c.context_window,
+                    supports_tools: c.supports_tools,
                     state,
                     cooldown_until: cooling,
                     reason: if state == "ready" { None } else { limit.reason },

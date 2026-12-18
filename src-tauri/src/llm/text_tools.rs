@@ -19,8 +19,8 @@ use std::collections::HashMap;
 use regex::Regex;
 use serde_json::Value;
 
+use super::json_repair::repair_json;
 use super::{FunctionCall, Message, ToolCall};
-use crate::agent::repair_json;
 
 /// What a model's text reply contained.
 #[derive(Debug, Default, PartialEq)]

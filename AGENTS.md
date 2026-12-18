@@ -27,13 +27,14 @@ code-agent-desktop/
 │   └── components/                  # ChatView, ApprovalCard (diff), ModelPanel (usage), SettingsModal (keys)
 └── src-tauri/src/
     ├── lib.rs                       # Tauri builder, state, invoke_handler
-    ├── agent.rs                     # Agent loop, tools schema, approvals, JSON repair, context compaction
+    ├── agent.rs                     # Agent loop, tools schema, approvals, context compaction
     ├── commands.rs                  # Settings commands: keys, model chain, usage status
     ├── db.rs                        # SQLite schema & queries
     ├── secrets.rs                   # OS keychain key store
     ├── mcp.rs                       # MCP stub (v2)
     ├── llm/
     │   ├── client.rs                # OpenAI-compatible SSE streaming client
+    │   ├── json_repair.rs           # Tolerant parsing of almost-JSON tool arguments
     │   ├── providers.rs             # Provider presets, free-model discovery, chain order
     │   ├── ratelimit.rs             # Rate-limit header parsing, failure classification
     │   ├── router.rs                # Free-model router: pick, switch, cooldowns, usage

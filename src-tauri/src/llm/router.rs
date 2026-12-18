@@ -16,6 +16,7 @@ use sqlx::SqlitePool;
 use super::client::{self, Completion};
 use super::providers::{self, ModelCandidate, Provider};
 use super::ratelimit::{Failure, RateInfo};
+use super::text_tools::{self, StreamFilter};
 use super::{Message, Usage, estimate_tokens, now_ms};
 use crate::db;
 use crate::secrets::KeyStore;
@@ -159,7 +160,6 @@ impl ModelRouter {
     fn pick(
         &self,
         needed_tokens: u64,
-        needs_tools: bool,
         skip: &HashSet<String>,
         now: i64,
     ) -> Result<ModelCandidate, String> {
@@ -180,9 +180,6 @@ impl ModelRouter {
                 || auth_failed.contains(&c.provider)
                 || !self.keys.has_key(c.provider)
             {
-                continue;
-            }
-            if needs_tools && !c.supports_tools {
                 continue;
             }
             if c.context_window < needed_tokens {
@@ -233,7 +230,7 @@ impl ModelRouter {
         let mut skip = HashSet::new();
         let mut reason: Option<String> = None;
         loop {
-            let candidate = self.pick(needed, tools.is_some(), &skip, now_ms())?;
+            let candidate = self.pick(needed, &skip, now_ms())?;
             let key = candidate.key();
             *self.active.lock().expect("active lock") = Some(key.clone());
             on(RouterEvent::ModelSelected {
@@ -242,21 +239,41 @@ impl ModelRouter {
             });
 
             let api_key = self.keys.get(candidate.provider);
+            // Models without native tool support get the tools as text.
+            let text_tools = tools.filter(|_| !candidate.supports_tools);
+            let text_messages = text_tools.map(|t| text_tools::to_text_messages(messages, t));
+            let mut filter = StreamFilter::default();
             let result = {
-                let mut on_token = |t: &str| on(RouterEvent::Token(t.to_string()));
+                let mut on_token = |t: &str| {
+                    let shown = if text_tools.is_some() {
+                        filter.push(t)
+                    } else {
+                        t.to_string()
+                    };
+                    if !shown.is_empty() {
+                        on(RouterEvent::Token(shown));
+                    }
+                };
                 client::stream_chat(
                     &self.http,
                     &candidate,
                     api_key.as_deref(),
-                    messages,
-                    tools,
+                    text_messages.as_deref().unwrap_or(messages),
+                    if text_tools.is_some() { None } else { tools },
                     &mut on_token,
                 )
                 .await
             };
 
             match result {
-                Ok(completion) => {
+                Ok(mut completion) => {
+                    if let Some(t) = text_tools {
+                        let rest = filter.finish();
+                        if !rest.is_empty() {
+                            on(RouterEvent::Token(rest));
+                        }
+                        apply_text_tool_calls(&mut completion, t, now_ms());
+                    }
                     let usage = completion.usage.unwrap_or(Usage {
                         prompt_tokens: size,
                         completion_tokens: estimate_tokens(&completion.content),
@@ -400,6 +417,24 @@ impl ModelRouter {
     }
 }
 
+/// Reads the tool calls out of a text-mode reply. Ids get a timestamp so
+/// they stay unique across turns, as the native API requires.
+fn apply_text_tool_calls(completion: &mut Completion, tools: &Value, now: i64) {
+    let parsed =
+        text_tools::parse_text_tool_calls(&completion.content, &text_tools::tool_names(tools));
+    completion.content = parsed.text;
+    completion.tool_calls = parsed
+        .calls
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut c)| {
+            c.id = format!("text_{now}_{i}");
+            c
+        })
+        .collect();
+    completion.tool_errors = parsed.errors;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +449,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn text_mode_reply_becomes_tool_calls_with_unique_ids() {
+        let tools = serde_json::json!([
+            {"type": "function", "function": {"name": "read_file", "parameters": {}}}
+        ]);
+        let mut c = Completion {
+            content: "Checking.
+<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"}}</tool_call>
+<tool_call>oops</tool_call>"
+                .into(),
+            tool_calls: Vec::new(),
+            usage: None,
+            rate: RateInfo::default(),
+            tool_errors: Vec::new(),
+        };
+        apply_text_tool_calls(&mut c, &tools, 42);
+        assert_eq!(c.content, "Checking.");
+        assert_eq!(c.tool_calls.len(), 1);
+        assert_eq!(c.tool_calls[0].id, "text_42_0");
+        assert_eq!(c.tool_calls[0].function.name, "read_file");
+        assert_eq!(c.tool_errors.len(), 1);
+    }
+
     async fn router_with(chain: Vec<ModelCandidate>) -> ModelRouter {
         let router = ModelRouter::load(db::init_in_memory().await).await.unwrap();
         *router.chain.write().unwrap() = chain;
@@ -423,7 +481,7 @@ mod tests {
     #[tokio::test]
     async fn picks_first_model_in_chain() {
         let r = router_with(vec![local("a", 32_000), local("b", 32_000)]).await;
-        let picked = r.pick(1000, true, &HashSet::new(), 0).unwrap();
+        let picked = r.pick(1000, &HashSet::new(), 0).unwrap();
         assert_eq!(picked.model, "a");
     }
 
@@ -444,7 +502,7 @@ mod tests {
             .await
             .unwrap();
         assert!(reason.contains("rate limited"));
-        let picked = r.pick(1000, true, &HashSet::new(), now_ms()).unwrap();
+        let picked = r.pick(1000, &HashSet::new(), now_ms()).unwrap();
         assert_eq!(picked.model, "b");
 
         // Cooldown survives a restart via the database.
@@ -462,24 +520,15 @@ mod tests {
                 ..LimitState::default()
             },
         );
-        assert_eq!(
-            r.pick(1000, true, &HashSet::new(), 4_000).unwrap().model,
-            "b"
-        );
-        assert_eq!(
-            r.pick(1000, true, &HashSet::new(), 6_000).unwrap().model,
-            "a"
-        );
+        assert_eq!(r.pick(1000, &HashSet::new(), 4_000).unwrap().model, "b");
+        assert_eq!(r.pick(1000, &HashSet::new(), 6_000).unwrap().model, "a");
     }
 
     #[tokio::test]
     async fn skips_models_too_small_for_the_request() {
         let r = router_with(vec![local("small", 8_000), local("big", 128_000)]).await;
-        assert_eq!(
-            r.pick(20_000, true, &HashSet::new(), 0).unwrap().model,
-            "big"
-        );
-        let err = r.pick(500_000, true, &HashSet::new(), 0).unwrap_err();
+        assert_eq!(r.pick(20_000, &HashSet::new(), 0).unwrap().model, "big");
+        let err = r.pick(500_000, &HashSet::new(), 0).unwrap_err();
         assert!(err.contains("too large"));
     }
 
@@ -493,7 +542,7 @@ mod tests {
                 ..LimitState::default()
             },
         );
-        let err = r.pick(1000, true, &HashSet::new(), 0).unwrap_err();
+        let err = r.pick(1000, &HashSet::new(), 0).unwrap_err();
         assert!(err.contains("next one frees up in 30s"), "{err}");
     }
 
@@ -511,8 +560,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(r.pick(1000, true, &skip, 0).unwrap().model, "b");
-        assert_eq!(r.pick(1000, true, &HashSet::new(), 0).unwrap().model, "a");
+        assert_eq!(r.pick(1000, &skip, 0).unwrap().model, "b");
+        assert_eq!(r.pick(1000, &HashSet::new(), 0).unwrap().model, "a");
     }
 
     #[tokio::test]

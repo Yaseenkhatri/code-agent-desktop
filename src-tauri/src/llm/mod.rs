@@ -29,6 +29,9 @@ impl Message {
     pub fn user(text: impl Into<String>) -> Self {
         Self::text("user", text)
     }
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self::text("assistant", text)
+    }
     pub fn tool_result(call_id: &str, text: impl Into<String>) -> Self {
         Self {
             role: "tool".into(),

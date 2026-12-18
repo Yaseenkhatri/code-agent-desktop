@@ -278,6 +278,23 @@ async fn agent_loop(
             tool_calls: (!calls.is_empty()).then(|| calls.clone()),
             tool_call_id: None,
         });
+        if calls.is_empty() && !completion.tool_errors.is_empty() {
+            // A text-mode model tried to call a tool but wrote it badly:
+            // tell it what went wrong instead of ending the turn.
+            let _ = app.emit("agent:turn_break", ());
+            if let Some(last) = messages.last_mut()
+                && last.content.is_none()
+            {
+                // Some APIs reject empty assistant messages.
+                last.content = Some("(tool call)".into());
+            }
+            messages.push(Message::user(format!(
+                "{}\nWrite the tool call again as one <tool_call> block holding \
+                 {{\"name\": ..., \"arguments\": {{...}}}}.",
+                completion.tool_errors.join("\n")
+            )));
+            continue;
+        }
         if calls.is_empty() {
             return Ok(content.unwrap_or_default());
         }

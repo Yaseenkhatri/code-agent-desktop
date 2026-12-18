@@ -76,7 +76,15 @@ impl ModelCandidate {
     }
 }
 
-/// Fetches the free, tool-capable models a provider offers right now.
+/// Free models without native tool support are used in text mode (see
+/// `llm/text_tools.rs`); this many at most join the chain.
+const MAX_TEXT_MODE_MODELS: usize = 5;
+/// Smallest context a text-mode model needs to fit the tool instructions
+/// plus a useful amount of code.
+const MIN_TEXT_MODE_CONTEXT: u64 = 16_000;
+
+/// Fetches the free models a provider offers right now. Models without
+/// native tool support are included and marked, to run in text mode.
 /// OpenAI is paid, so it is never added automatically.
 pub async fn discover(
     http: &reqwest::Client,
@@ -108,17 +116,31 @@ pub fn parse_models(provider: Provider, body: &Value) -> Vec<ModelCandidate> {
                 .as_array()
                 .unwrap_or(&empty)
                 .iter()
-                .filter(|m| is_openrouter_free(m) && has_tools_param(m))
+                .filter(|m| is_openrouter_free(m))
                 .filter_map(|m| {
                     Some(ModelCandidate {
                         provider,
                         model: m["id"].as_str()?.to_string(),
                         context_window: m["context_length"].as_u64().unwrap_or(8192),
-                        supports_tools: true,
+                        supports_tools: has_tools_param(m),
                     })
                 })
+                // Text mode spends part of the context on tool instructions.
+                .filter(|m| m.supports_tools || m.context_window >= MIN_TEXT_MODE_CONTEXT)
                 .collect();
-            models.sort_by_key(|m| std::cmp::Reverse(m.context_window));
+            // Native tool support first (more reliable), then largest context.
+            models.sort_by_key(|m| {
+                (
+                    std::cmp::Reverse(m.supports_tools),
+                    std::cmp::Reverse(m.context_window),
+                )
+            });
+            // Text-mode models are a fallback: keep a few, not the whole list.
+            let mut text_mode = 0;
+            models.retain(|m| {
+                text_mode += usize::from(!m.supports_tools);
+                m.supports_tools || text_mode <= MAX_TEXT_MODE_MODELS
+            });
             models
         }
         Provider::Groq => body["data"]
@@ -294,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn openrouter_keeps_only_free_tool_models() {
+    fn openrouter_keeps_free_models_native_tools_first() {
         let body = json!({"data": [
             {"id": "a/model:free", "context_length": 32000, "supported_parameters": ["tools"],
              "pricing": {"prompt": "0", "completion": "0"}},
@@ -303,11 +325,37 @@ mod tests {
             {"id": "c/free-no-tools:free", "context_length": 64000, "supported_parameters": [],
              "pricing": {"prompt": "0", "completion": "0"}},
             {"id": "d/big:free", "context_length": 128000, "supported_parameters": ["tools", "temperature"],
+             "pricing": {"prompt": "0", "completion": "0"}},
+            {"id": "e/tiny-no-tools:free", "context_length": 8192, "supported_parameters": [],
              "pricing": {"prompt": "0", "completion": "0"}}
         ]});
         let models = parse_models(Provider::OpenRouter, &body);
-        let ids: Vec<&str> = models.iter().map(|m| m.model.as_str()).collect();
-        assert_eq!(ids, ["d/big:free", "a/model:free"]);
+        let ids: Vec<(&str, bool)> = models
+            .iter()
+            .map(|m| (m.model.as_str(), m.supports_tools))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("d/big:free", true),
+                ("a/model:free", true),
+                ("c/free-no-tools:free", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn openrouter_caps_text_mode_models() {
+        let data: Vec<Value> = (0..8)
+            .map(|i| {
+                json!({"id": format!("m{i}:free"), "context_length": 32000 + i,
+                       "supported_parameters": [], "pricing": {"prompt": "0", "completion": "0"}})
+            })
+            .collect();
+        let models = parse_models(Provider::OpenRouter, &json!({ "data": data }));
+        assert_eq!(models.len(), MAX_TEXT_MODE_MODELS);
+        assert!(models.iter().all(|m| !m.supports_tools));
+        assert_eq!(models[0].model, "m7:free");
     }
 
     #[test]

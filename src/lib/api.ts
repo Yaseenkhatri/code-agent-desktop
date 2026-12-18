@@ -40,6 +40,8 @@ export interface ModelStatus {
   provider: ProviderId;
   model: string;
   context_window: number;
+  /** False: the model runs tools in text mode. */
+  supports_tools: boolean;
   state: ModelState;
   cooldown_until: number | null;
   reason: string | null;

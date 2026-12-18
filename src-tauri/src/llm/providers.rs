@@ -105,7 +105,39 @@ pub async fn discover(
         return Err(format!("{} returned HTTP {}", provider.id(), resp.status()));
     }
     let body: Value = resp.json().await.map_err(|e| e.to_string())?;
-    Ok(parse_models(provider, &body))
+    let mut models = parse_models(provider, &body);
+    if provider == Provider::Ollama {
+        mark_ollama_tool_support(http, &mut models).await;
+    }
+    Ok(models)
+}
+
+/// Ollama's model list doesn't say which models support tools, and a
+/// native tool request to one that doesn't fails. `/api/show` reports it
+/// per model; anything unconfirmed runs in text mode, which works for all.
+async fn mark_ollama_tool_support(http: &reqwest::Client, models: &mut [ModelCandidate]) {
+    let checks = futures_util::future::join_all(models.iter().map(|m| async move {
+        let resp = http
+            .post("http://localhost:11434/api/show")
+            .json(&serde_json::json!({ "model": m.model }))
+            .send()
+            .await
+            .ok()?;
+        let body: Value = resp.json().await.ok()?;
+        Some(ollama_supports_tools(&body))
+    }))
+    .await;
+    for (m, supports) in models.iter_mut().zip(checks) {
+        m.supports_tools = supports.unwrap_or(false);
+    }
+}
+
+/// Reads `capabilities` from an Ollama `/api/show` reply. Older Ollama
+/// versions don't send it, so a missing list means no.
+pub fn ollama_supports_tools(show: &Value) -> bool {
+    show["capabilities"]
+        .as_array()
+        .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("tools")))
 }
 
 pub fn parse_models(provider: Provider, body: &Value) -> Vec<ModelCandidate> {
@@ -168,7 +200,8 @@ pub fn parse_models(provider: Provider, body: &Value) -> Vec<ModelCandidate> {
                     provider,
                     model: id.to_string(),
                     context_window: 8192,
-                    supports_tools: true,
+                    // Confirmed per model by `mark_ollama_tool_support`.
+                    supports_tools: false,
                 })
             })
             .collect(),
@@ -356,6 +389,18 @@ mod tests {
         assert_eq!(models.len(), MAX_TEXT_MODE_MODELS);
         assert!(models.iter().all(|m| !m.supports_tools));
         assert_eq!(models[0].model, "m7:free");
+    }
+
+    #[test]
+    fn reads_ollama_tool_capability() {
+        assert!(ollama_supports_tools(
+            &json!({"capabilities": ["completion", "tools"]})
+        ));
+        assert!(!ollama_supports_tools(
+            &json!({"capabilities": ["completion", "vision"]})
+        ));
+        // Older Ollama: no capabilities field, so text mode.
+        assert!(!ollama_supports_tools(&json!({"modelfile": "..."})));
     }
 
     #[test]

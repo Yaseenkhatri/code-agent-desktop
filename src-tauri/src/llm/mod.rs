@@ -3,6 +3,7 @@
 //! when limits are hit.
 
 pub mod client;
+pub mod json_repair;
 pub mod providers;
 pub mod ratelimit;
 pub mod router;

@@ -14,6 +14,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Notify, oneshot};
 
 use crate::db;
+use crate::llm::json_repair::repair_json;
 use crate::llm::router::{ModelRouter, RouterEvent};
 use crate::llm::{Message, ToolCall, estimate_tokens, now_ms};
 use crate::tools::checkpoint::{Checkpoints, RestoreReport};
@@ -477,35 +478,6 @@ async fn checkpoint(app: &AppHandle, state: &AgentState, workspace: &Path, label
     }
 }
 
-/// Parses tool arguments, repairing common small-model mistakes:
-/// code fences, empty strings, and trailing commas.
-pub fn repair_json(raw: &str) -> Result<Value, String> {
-    let mut text = raw.trim();
-    if let Some(inner) = text
-        .strip_prefix("```json")
-        .or_else(|| text.strip_prefix("```"))
-    {
-        text = inner.trim_end_matches("```").trim();
-    }
-    if text.is_empty() {
-        return Ok(json!({}));
-    }
-    if let Ok(v) = serde_json::from_str::<Value>(text) {
-        // Some models double-encode: "{\"path\": ...}"
-        if let Some(s) = v.as_str()
-            && let Ok(inner) = serde_json::from_str::<Value>(s)
-        {
-            return Ok(inner);
-        }
-        return Ok(v);
-    }
-    let no_trailing_commas = regex::Regex::new(r",\s*([}\]])")
-        .expect("static regex")
-        .replace_all(text, "$1");
-    serde_json::from_str(&no_trailing_commas)
-        .map_err(|e| format!("tool arguments are not valid JSON ({e}). Send a JSON object."))
-}
-
 /// Keeps the conversation small: once over budget, old tool outputs are
 /// replaced with a short note (newest messages are always kept whole).
 fn compact(messages: &mut [Message]) {
@@ -656,24 +628,6 @@ fn tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn repairs_common_json_mistakes() {
-        assert_eq!(repair_json("").unwrap(), json!({}));
-        assert_eq!(
-            repair_json(r#"{"path": "a.rs",}"#).unwrap(),
-            json!({"path": "a.rs"})
-        );
-        assert_eq!(
-            repair_json("```json\n{\"path\": \"a.rs\"}\n```").unwrap(),
-            json!({"path": "a.rs"})
-        );
-        assert_eq!(
-            repair_json(r#""{\"path\": \"a.rs\"}""#).unwrap(),
-            json!({"path": "a.rs"})
-        );
-        assert!(repair_json("not json").is_err());
-    }
 
     #[test]
     fn compacts_old_tool_output_only() {

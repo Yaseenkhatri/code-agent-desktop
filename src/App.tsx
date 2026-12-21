@@ -61,7 +61,7 @@ function App() {
       : "Ask the agent… e.g. “Add input validation to the signup form”";
 
   return (
-    <div className="flex h-screen flex-col bg-zinc-900 text-zinc-100">
+    <div className="flex h-screen flex-col overflow-hidden bg-zinc-900 text-zinc-100">
       <header className="flex items-center gap-3 border-b border-zinc-800 px-4 py-2">
         <span className="text-sm font-semibold">Code Agent</span>
         <button
@@ -71,9 +71,9 @@ function App() {
         >
           {workspace ?? "Open folder…"}
         </button>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex min-w-0 items-center gap-2">
           {agent.currentModel && (
-            <span className="font-mono text-xs text-zinc-500" title="Model used for the last request">
+            <span className="truncate font-mono text-xs text-zinc-500" title="Model used for the last request">
               {agent.currentModel}
             </span>
           )}

@@ -116,7 +116,14 @@ pub enum Failure {
     RateLimited { until: i64, message: String },
     /// Request too big for this model's context or per-minute token cap.
     /// Skip it for this request only.
-    TooLarge { message: String },
+    TooLarge {
+        message: String,
+        /// Largest request the model accepts, when the error states it
+        /// (Groq: "tokens per minute (TPM): Limit 8000, Requested 9234").
+        limit: Option<u64>,
+        /// Size of the refused request, in the provider's own token count.
+        requested: Option<u64>,
+    },
     /// Bad or missing key: skip every model of this provider until the key changes.
     Auth { message: String },
     /// Model removed or unknown: skip it for a long time.
@@ -130,7 +137,9 @@ pub enum Failure {
 const MINUTE_MS: i64 = 60_000;
 
 pub fn classify(status: u16, info: &RateInfo, body: &str, now_ms: i64) -> Failure {
-    let message = extract_error_message(body).unwrap_or_else(|| format!("HTTP {status}"));
+    let message = extract_error_message(body)
+        .map(|m| tidy_message(&m))
+        .unwrap_or_else(|| format!("HTTP {status}"));
     let lower = message.to_lowercase();
     let too_large = lower.contains("context")
         || lower.contains("too large")
@@ -139,7 +148,7 @@ pub fn classify(status: u16, info: &RateInfo, body: &str, now_ms: i64) -> Failur
         || lower.contains("reduce the length");
 
     match status {
-        429 if too_large && lower.contains("request") => Failure::TooLarge { message },
+        429 if too_large && lower.contains("request") => too_large_failure(message),
         429 => {
             let until = info
                 .exhausted_until()
@@ -158,13 +167,53 @@ pub fn classify(status: u16, info: &RateInfo, body: &str, now_ms: i64) -> Failur
             until: now_ms + 24 * 60 * MINUTE_MS,
             message,
         },
-        400 | 413 | 422 if too_large => Failure::TooLarge { message },
-        413 => Failure::TooLarge { message },
+        400 | 413 | 422 if too_large => too_large_failure(message),
+        413 => too_large_failure(message),
         408 | 500..=599 => Failure::Transient {
             until: now_ms + MINUTE_MS / 2,
             message,
         },
         _ => Failure::Fatal { message },
+    }
+}
+
+/// Reads "Limit N, Requested M" from a too-large error. A limit on
+/// *output* tokens says nothing about how big the input may be, so it is
+/// ignored (the client caps the reply size with `max_tokens`).
+fn too_large_failure(message: String) -> Failure {
+    let lower = message.to_lowercase();
+    let number_after = |label: &str| {
+        let re =
+            regex::Regex::new(&format!(r"{label}\s*:?\s*([0-9][0-9,]*)")).expect("static regex");
+        re.captures(&lower)
+            .and_then(|c| c[1].replace(',', "").parse::<u64>().ok())
+    };
+    let output_limit = lower.contains("output tokens");
+    Failure::TooLarge {
+        limit: if output_limit {
+            None
+        } else {
+            number_after("limit")
+        },
+        requested: number_after("requested"),
+        message,
+    }
+}
+
+/// Shortens provider errors for the UI: drops account details (Groq puts
+/// the organization id and service tier in every message) and long tails.
+pub fn tidy_message(message: &str) -> String {
+    let re =
+        regex::Regex::new(r"\s*(in organization|service tier)\s+`[^`]*`").expect("static regex");
+    let cleaned = re.replace_all(message.trim(), "");
+    let cleaned = cleaned
+        .split(" Need more tokens?")
+        .next()
+        .unwrap_or_default();
+    const MAX: usize = 200;
+    match cleaned.char_indices().nth(MAX) {
+        Some((i, _)) => format!("{}…", &cleaned[..i]),
+        None => cleaned.to_string(),
     }
 }
 
@@ -258,6 +307,47 @@ mod tests {
     fn classifies_429_without_headers_as_one_minute() {
         let f = classify(429, &RateInfo::default(), "", NOW);
         assert!(matches!(f, Failure::RateLimited { until, .. } if until == NOW + 60_000));
+    }
+
+    #[test]
+    fn reads_groq_tpm_limit_and_hides_account_details() {
+        let body = r#"{"error":{"message":"Request too large for model `qwen/qwen3.8-27b` in organization `org_abc123` service tier `on_demand` on tokens per minute (TPM): Limit 8,000, Requested 9234, please reduce your message size and try again. Need more tokens? Upgrade to Dev Tier today at https://console.groq.com/settings/billing","type":"tokens"}}"#;
+        let f = classify(413, &RateInfo::default(), body, NOW);
+        let Failure::TooLarge {
+            message,
+            limit,
+            requested,
+        } = f
+        else {
+            panic!("expected TooLarge, got {f:?}");
+        };
+        assert_eq!(limit, Some(8000));
+        assert_eq!(requested, Some(9234));
+        assert!(!message.contains("org_abc123"), "{message}");
+        assert!(!message.contains("on_demand"), "{message}");
+        assert!(!message.contains("Upgrade"), "{message}");
+        assert!(
+            message
+                .starts_with("Request too large for model `qwen/qwen3.8-27b` on tokens per minute"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn output_token_limits_do_not_cap_input() {
+        let body = r#"{"error":{"message":"Request too large for model `m` on output tokens per minute (OTPM): Limit 6000, Requested 32768"}}"#;
+        let f = classify(413, &RateInfo::default(), body, NOW);
+        assert!(
+            matches!(
+                f,
+                Failure::TooLarge {
+                    limit: None,
+                    requested: Some(32768),
+                    ..
+                }
+            ),
+            "{f:?}"
+        );
     }
 
     #[test]

@@ -23,7 +23,9 @@ use crate::secrets::KeyStore;
 
 /// Tokens reserved for the model's reply when checking context fit.
 const OUTPUT_RESERVE: u64 = 2048;
-const MAX_CHAIN: usize = 15;
+/// Most models each provider contributes, so one provider with many free
+/// models (Groq) can't push the others (the fallback) out of the chain.
+const MAX_PER_PROVIDER: usize = 8;
 
 /// Events the router reports while serving one request.
 #[derive(Debug, Clone)]
@@ -45,6 +47,18 @@ struct LimitState {
     last_rate: RateInfo,
     /// Failures in a row since the last success; drives `backoff_until`.
     strikes: u32,
+    /// Largest request (in our token estimate) the model accepts, learned
+    /// from a "request too large" error such as Groq's per-minute caps.
+    max_request_tokens: Option<u64>,
+}
+
+/// Converts a provider's stated limit into our token estimate, using the
+/// refused request's size in both units: our `needed` vs its `requested`.
+fn learned_cap(limit: u64, requested: Option<u64>, needed: u64) -> u64 {
+    match requested {
+        Some(r) if r > 0 => (limit as u128 * needed as u128 / r as u128) as u64,
+        _ => limit,
+    }
 }
 
 /// Cooldown for a model that keeps failing. Free models often refuse with
@@ -165,7 +179,7 @@ impl ModelRouter {
                 Err(e) => errors.push(e),
             }
         }
-        let chain = providers::build_chain(found, MAX_CHAIN);
+        let chain = providers::build_chain(found, MAX_PER_PROVIDER);
         let json = serde_json::to_string(&chain).map_err(|e| e.to_string())?;
         db::set_setting(&self.pool, "model_chain", &json)
             .await
@@ -200,7 +214,11 @@ impl ModelRouter {
             {
                 continue;
             }
-            if c.context_window < needed_tokens {
+            let learned = limits
+                .get(&key)
+                .and_then(|l| l.max_request_tokens)
+                .unwrap_or(u64::MAX);
+            if c.context_window.min(learned) < needed_tokens {
                 too_small += 1;
                 continue;
             }
@@ -306,7 +324,7 @@ impl ModelRouter {
                     }
                     let _ = db::record_usage(&self.pool, today(now_ms()), &key, 0, 0, true).await;
                     reason = Some(
-                        self.after_failure(&candidate, e.failure, e.rate, &mut skip)
+                        self.after_failure(&candidate, e.failure, e.rate, needed, &mut skip)
                             .await?,
                     );
                 }
@@ -345,6 +363,7 @@ impl ModelRouter {
         candidate: &ModelCandidate,
         failure: Failure,
         rate: RateInfo,
+        needed: u64,
         skip: &mut HashSet<String>,
     ) -> Result<String, String> {
         let key = candidate.key();
@@ -367,8 +386,21 @@ impl ModelRouter {
                 Some(backoff_until(until, strikes, now)),
                 format!("error: {message}"),
             ),
-            Failure::TooLarge { message } => {
+            Failure::TooLarge {
+                message,
+                limit,
+                requested,
+            } => {
                 skip.insert(key.clone());
+                // Remember the size limit so later, still-large requests skip
+                // this model instead of failing on it at every step.
+                if let Some(limit) = limit {
+                    let cap = learned_cap(limit, requested, needed);
+                    let mut limits = self.limits.lock().expect("limits lock");
+                    let state = limits.entry(key.clone()).or_default();
+                    state.max_request_tokens =
+                        Some(state.max_request_tokens.map_or(cap, |c| c.min(cap)));
+                }
                 (None, format!("request too large: {message}"))
             }
             Failure::Auth { message } => {
@@ -525,9 +557,15 @@ mod tests {
             message: "Provider returned error".into(),
         };
         for _ in 0..2 {
-            r.after_failure(&a, limited(), RateInfo::default(), &mut HashSet::new())
-                .await
-                .unwrap();
+            r.after_failure(
+                &a,
+                limited(),
+                RateInfo::default(),
+                1000,
+                &mut HashSet::new(),
+            )
+            .await
+            .unwrap();
         }
         let until = r.limits.lock().unwrap()["ollama/a"].cooldown_until.unwrap();
         assert!(until >= now_ms() + 4 * 60_000, "second strike waits ~5 min");
@@ -539,6 +577,36 @@ mod tests {
         r.after_success("ollama/a", &RateInfo::default(), usage)
             .await;
         assert_eq!(r.limits.lock().unwrap()["ollama/a"].strikes, 0);
+    }
+
+    #[test]
+    fn learned_cap_converts_provider_tokens_to_our_estimate() {
+        // We estimated 10k, the provider counted 12k and allows 6k: our
+        // estimate must stay under 5k for the request to fit.
+        assert_eq!(learned_cap(6000, Some(12_000), 10_000), 5000);
+        assert_eq!(learned_cap(6000, None, 10_000), 6000);
+    }
+
+    #[tokio::test]
+    async fn learned_size_limit_skips_model_for_later_requests() {
+        let r = router_with(vec![local("a", 32_000), local("b", 32_000)]).await;
+        r.after_failure(
+            &local("a", 32_000),
+            Failure::TooLarge {
+                message: "TPM".into(),
+                limit: Some(8000),
+                requested: Some(9000),
+            },
+            RateInfo::default(),
+            9000,
+            &mut HashSet::new(),
+        )
+        .await
+        .unwrap();
+        // A fresh request that is still too big skips "a"...
+        assert_eq!(r.pick(9000, &HashSet::new(), 0).unwrap().model, "b");
+        // ...but a small one may use it again.
+        assert_eq!(r.pick(2000, &HashSet::new(), 0).unwrap().model, "a");
     }
 
     async fn router_with(chain: Vec<ModelCandidate>) -> ModelRouter {
@@ -566,6 +634,7 @@ mod tests {
                     message: "limit".into(),
                 },
                 RateInfo::default(),
+                1000,
                 &mut HashSet::new(),
             )
             .await
@@ -623,8 +692,11 @@ mod tests {
             &local("a", 32_000),
             Failure::TooLarge {
                 message: "TPM".into(),
+                limit: None,
+                requested: None,
             },
             RateInfo::default(),
+            1000,
             &mut skip,
         )
         .await

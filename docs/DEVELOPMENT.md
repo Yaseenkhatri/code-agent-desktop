@@ -143,7 +143,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 - OpenRouter: models that are free: **every** listed price is zero (tokens, per-request, image and other fees), or, with no price list, the id ends in `:free`. Those with native tool support come first, largest context first; then up to 5 without it (16k context or more), which run in **text mode**.
 - Ollama: local models from `http://localhost:11434/api/tags`, if Ollama is running. Tool support is checked per model with `/api/show` (`capabilities`); models without it, or on older Ollama versions, run in text mode.
 - OpenAI is paid and is never added automatically.
-- Order: Groq → OpenRouter → Ollama, max 15 models. Model names are never hardcoded; they change too often.
+- Order: Groq → OpenRouter → Ollama, at most 8 models from each provider, so one provider can't push the others (the fallback) out of the chain. Model names are never hardcoded; they change too often.
 
 **Picking a model** for each request: the first model in the chain that
 1. has a key (or is Ollama),
@@ -157,7 +157,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 |---|---|---|
 | Rate limited | HTTP 429, or headers show 0 requests left | Cool down until the reset time the provider reports (default 60 s), try the next model |
 | Out of credits | HTTP 402 | Cool down 1 hour |
-| Too large | Context-length error, Groq TPM 413 | Skip this model **for this request only** |
+| Too large | Context-length error, Groq TPM 413 | Skip this model for this request. If the error states a limit (Groq: "Limit 8000, Requested 9234"), remember it and skip the model for every later request that is still that big. Output-token limits are not remembered: replies are capped at 4096 tokens (`max_tokens`) instead. |
 | Bad key | HTTP 401/403 | Skip the whole provider until the key changes |
 | Model gone | HTTP 404 | Cool down 24 hours |
 | Server/network | 5xx, timeout, idle stream (90 s) | Cool down 30 s |

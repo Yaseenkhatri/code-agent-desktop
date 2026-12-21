@@ -36,7 +36,7 @@ export function ApprovalCard({ request, status, onResolve }: Props) {
       <div className="flex items-center justify-between gap-3 border-b border-zinc-800 px-3 py-2">
         <div className="min-w-0 text-sm">
           <span className="text-amber-400">{isEdit ? "Edit file" : "Run command"}</span>{" "}
-          <code className="truncate text-zinc-200">{request.title}</code>
+          <code className="[overflow-wrap:anywhere] text-zinc-200">{request.title}</code>
         </div>
         {status === "pending" ? (
           <div className="flex shrink-0 gap-2">
@@ -62,7 +62,7 @@ export function ApprovalCard({ request, status, onResolve }: Props) {
       {isEdit ? (
         <DiffView diff={request.detail} />
       ) : (
-        <pre className="bg-zinc-950 p-3 font-mono text-xs text-zinc-200">$ {request.detail}</pre>
+        <pre className="whitespace-pre-wrap [overflow-wrap:anywhere] bg-zinc-950 p-3 font-mono text-xs text-zinc-200">$ {request.detail}</pre>
       )}
     </div>
   );

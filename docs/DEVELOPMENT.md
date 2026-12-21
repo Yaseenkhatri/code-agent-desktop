@@ -26,7 +26,7 @@ Free models are weaker, have small context windows and strict rate limits. Most 
 |---|---|
 | Hit rate limits often | Router switches to the next free model automatically, tracks usage, remembers cooldowns |
 | Get diff line numbers wrong | Model sends search/replace blocks; the app builds the diff |
-| Produce broken tool-call JSON | JSON repair before parsing; errors go back to the model so it can retry |
+| Produce broken tool-call JSON | `llm/json_repair.rs` fixes single quotes, unquoted keys, `True`/`None`, raw line breaks and stray quotes in strings, trailing commas, and cut-off JSON; what it can't fix goes back to the model to retry |
 | Small context / per-minute token caps | Old tool output is trimmed; oversized requests route to bigger models |
 | Make mistakes | Every change is approved by the user and checkpointed; one-click Undo |
 
@@ -141,7 +141,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 **Building the chain** (`refresh_models`, runs when a key is saved or Refresh is clicked):
 - Groq: every chat model from `GET /models` (speech, embedding and guard models are filtered out).
 - OpenRouter: models that are free (`:free` or zero price). Those with native tool support come first, largest context first; then up to 5 without it (16k context or more), which run in **text mode**.
-- Ollama: local models from `http://localhost:11434/api/tags`, if Ollama is running.
+- Ollama: local models from `http://localhost:11434/api/tags`, if Ollama is running. Tool support is checked per model with `/api/show` (`capabilities`); models without it, or on older Ollama versions, run in text mode.
 - OpenAI is paid and is never added automatically.
 - Order: Groq → OpenRouter → Ollama, max 15 models. Model names are never hardcoded; they change too often.
 

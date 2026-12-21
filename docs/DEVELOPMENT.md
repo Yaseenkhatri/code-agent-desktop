@@ -140,7 +140,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 
 **Building the chain** (`refresh_models`, runs when a key is saved or Refresh is clicked):
 - Groq: every chat model from `GET /models` (speech, embedding and guard models are filtered out).
-- OpenRouter: models that are free (`:free` or zero price). Those with native tool support come first, largest context first; then up to 5 without it (16k context or more), which run in **text mode**.
+- OpenRouter: models that are free: **every** listed price is zero (tokens, per-request, image and other fees), or, with no price list, the id ends in `:free`. Those with native tool support come first, largest context first; then up to 5 without it (16k context or more), which run in **text mode**.
 - Ollama: local models from `http://localhost:11434/api/tags`, if Ollama is running. Tool support is checked per model with `/api/show` (`capabilities`); models without it, or on older Ollama versions, run in text mode.
 - OpenAI is paid and is never added automatically.
 - Order: Groq → OpenRouter → Ollama, max 15 models. Model names are never hardcoded; they change too often.
@@ -161,6 +161,8 @@ cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 | Bad key | HTTP 401/403 | Skip the whole provider until the key changes |
 | Model gone | HTTP 404 | Cool down 24 hours |
 | Server/network | 5xx, timeout, idle stream (90 s) | Cool down 30 s |
+
+**Repeat failures back off:** a model that fails again before it succeeds waits at least 5 minutes, then 15, then 30 (rate limits and server errors only). A longer reset reported by the provider always wins, and one success resets the count. Free OpenRouter models often return a bare 429 ("Provider returned error") with no reset time; without this they would be retried every minute.
 | Our bug | Other 4xx | Stop and show the error; switching won't help |
 
 If a model fails after streaming some text, the UI receives `agent:discard` and the next model starts the answer fresh.

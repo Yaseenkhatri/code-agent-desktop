@@ -43,6 +43,22 @@ struct LimitState {
     cooldown_until: Option<i64>,
     reason: Option<String>,
     last_rate: RateInfo,
+    /// Failures in a row since the last success; drives `backoff_until`.
+    strikes: u32,
+}
+
+/// Cooldown for a model that keeps failing. Free models often refuse with
+/// a bare 429 and no reset time, so the provider's guess (or our 60 s
+/// default) is stretched: 5, then 15, then 30 minutes for repeat failures.
+fn backoff_until(provider_until: i64, strikes: u32, now: i64) -> i64 {
+    const MIN: i64 = 60_000;
+    let floor = match strikes {
+        0 | 1 => 0,
+        2 => 5 * MIN,
+        3 => 15 * MIN,
+        _ => 30 * MIN,
+    };
+    provider_until.max(now + floor)
 }
 
 /// Per-model status for the usage panel.
@@ -101,7 +117,7 @@ impl ModelRouter {
                 LimitState {
                     cooldown_until: Some(until),
                     reason: Some(reason),
-                    last_rate: RateInfo::default(),
+                    ..LimitState::default()
                 },
             );
         }
@@ -304,6 +320,7 @@ impl ModelRouter {
             let mut limits = self.limits.lock().expect("limits lock");
             let state = limits.entry(key.to_string()).or_default();
             state.last_rate = rate.clone();
+            state.strikes = 0;
             state.cooldown_until = exhausted;
             state.reason = exhausted.map(|_| "quota used up; waiting for reset".to_string());
         }
@@ -331,14 +348,25 @@ impl ModelRouter {
         skip: &mut HashSet<String>,
     ) -> Result<String, String> {
         let key = candidate.key();
+        let strikes = {
+            let mut limits = self.limits.lock().expect("limits lock");
+            let state = limits.entry(key.clone()).or_default();
+            state.strikes += 1;
+            state.strikes
+        };
+        let now = now_ms();
         let (cooldown, reason) = match failure {
-            Failure::RateLimited { until, message } => {
-                (Some(until), format!("rate limited: {message}"))
-            }
+            Failure::RateLimited { until, message } => (
+                Some(backoff_until(until, strikes, now)),
+                format!("rate limited: {message}"),
+            ),
             Failure::ModelUnavailable { until, message } => {
                 (Some(until), format!("unavailable: {message}"))
             }
-            Failure::Transient { until, message } => (Some(until), format!("error: {message}")),
+            Failure::Transient { until, message } => (
+                Some(backoff_until(until, strikes, now)),
+                format!("error: {message}"),
+            ),
             Failure::TooLarge { message } => {
                 skip.insert(key.clone());
                 (None, format!("request too large: {message}"))
@@ -473,6 +501,44 @@ mod tests {
         assert_eq!(c.tool_calls[0].id, "text_42_0");
         assert_eq!(c.tool_calls[0].function.name, "read_file");
         assert_eq!(c.tool_errors.len(), 1);
+    }
+
+    #[test]
+    fn backoff_grows_with_repeated_failures() {
+        let now = 1_000_000;
+        let provider = now + 60_000;
+        assert_eq!(backoff_until(provider, 1, now), provider);
+        assert_eq!(backoff_until(provider, 2, now), now + 5 * 60_000);
+        assert_eq!(backoff_until(provider, 3, now), now + 15 * 60_000);
+        assert_eq!(backoff_until(provider, 9, now), now + 30 * 60_000);
+        // A longer reset reported by the provider always wins.
+        let daily = now + 6 * 60 * 60_000;
+        assert_eq!(backoff_until(daily, 2, now), daily);
+    }
+
+    #[tokio::test]
+    async fn repeated_rate_limits_back_off_and_success_resets() {
+        let r = router_with(vec![local("a", 32_000), local("b", 32_000)]).await;
+        let a = local("a", 32_000);
+        let limited = || Failure::RateLimited {
+            until: now_ms() + 60_000,
+            message: "Provider returned error".into(),
+        };
+        for _ in 0..2 {
+            r.after_failure(&a, limited(), RateInfo::default(), &mut HashSet::new())
+                .await
+                .unwrap();
+        }
+        let until = r.limits.lock().unwrap()["ollama/a"].cooldown_until.unwrap();
+        assert!(until >= now_ms() + 4 * 60_000, "second strike waits ~5 min");
+
+        let usage = Usage {
+            prompt_tokens: 1,
+            completion_tokens: 1,
+        };
+        r.after_success("ollama/a", &RateInfo::default(), usage)
+            .await;
+        assert_eq!(r.limits.lock().unwrap()["ollama/a"].strikes, 0);
     }
 
     async fn router_with(chain: Vec<ModelCandidate>) -> ModelRouter {

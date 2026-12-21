@@ -32,6 +32,8 @@ export function SettingsModal({ settings, onClose, onChanged }: Props) {
       const paid = r.provider === "openai" ? " OpenAI is paid, so it is not used automatically." : "";
       setMessage({ text: what + paid + describe(r.refresh.chain.length, r.refresh.errors), error: r.refresh.errors.length > 0 });
       onChanged();
+      // Close once the confirmation has been read; errors stay open.
+      if (!r.refresh.errors.length) setTimeout(onClose, 1500);
     } catch (e) {
       setMessage({ text: String(e), error: true });
     } finally {

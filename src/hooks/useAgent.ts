@@ -9,7 +9,10 @@ export type ChatItem =
   | { kind: "tool"; name: string; summary: string; ok: boolean }
   | { kind: "switch"; model: string; reason: string }
   | { kind: "approval"; request: ApprovalRequest; status: "pending" | "approved" | "rejected" }
-  | { kind: "notice"; text: string; tone: "info" | "error" };
+  | { kind: "notice"; text: string; tone: "info" | "error"; canContinue?: boolean };
+
+/** Start of the agent's error when one message used up its tool steps (agent.rs MAX_STEPS). */
+const STEP_LIMIT_PREFIX = "Stopped after";
 
 /** Closes the streaming assistant bubble, if one is open. */
 function closeOpen(items: ChatItem[]): ChatItem[] {
@@ -67,8 +70,8 @@ export function useAgent(workspace: string | null) {
     };
   }, []);
 
-  const notice = (text: string, tone: "info" | "error") =>
-    setItems((prev) => [...closeOpen(prev), { kind: "notice", text, tone }]);
+  const notice = (text: string, tone: "info" | "error", canContinue = false) =>
+    setItems((prev) => [...closeOpen(prev), { kind: "notice", text, tone, canContinue }]);
 
   const send = useCallback(
     async (prompt: string) => {
@@ -79,7 +82,8 @@ export function useAgent(workspace: string | null) {
       try {
         await api.runAgentTurn(prompt, workspace);
       } catch (e) {
-        notice(String(e), "error");
+        const text = String(e);
+        notice(text, "error", text.startsWith(STEP_LIMIT_PREFIX));
       } finally {
         setItems(closeOpen);
         setBusy(false);

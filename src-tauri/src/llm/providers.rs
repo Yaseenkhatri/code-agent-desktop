@@ -209,15 +209,21 @@ pub fn parse_models(provider: Provider, body: &Value) -> Vec<ModelCandidate> {
     }
 }
 
+/// Free means every listed price is zero: tokens, but also per-request,
+/// image, web-search and reasoning fees. A model with no price list counts
+/// only if its id ends in `:free`.
 fn is_openrouter_free(m: &Value) -> bool {
-    let id = m["id"].as_str().unwrap_or_default();
-    let price_zero = |field: &str| {
-        m["pricing"][field]
-            .as_str()
-            .and_then(|p| p.parse::<f64>().ok())
-            .is_some_and(|p| p == 0.0)
+    let Some(prices) = m["pricing"].as_object().filter(|p| !p.is_empty()) else {
+        return m["id"].as_str().is_some_and(|id| id.ends_with(":free"));
     };
-    id.ends_with(":free") || (price_zero("prompt") && price_zero("completion"))
+    prices.values().all(|v| {
+        let price = match v {
+            Value::String(s) => s.trim().parse::<f64>().ok(),
+            Value::Number(n) => n.as_f64(),
+            _ => None,
+        };
+        price == Some(0.0)
+    })
 }
 
 fn has_tools_param(m: &Value) -> bool {
@@ -375,6 +381,20 @@ mod tests {
                 ("c/free-no-tools:free", false),
             ]
         );
+    }
+
+    #[test]
+    fn openrouter_free_means_every_price_is_zero() {
+        let free = json!({"id": "a:free", "pricing": {"prompt": "0", "completion": "0", "request": "0", "image": "0"}});
+        assert!(is_openrouter_free(&free));
+        let request_fee = json!({"id": "b:free", "pricing": {"prompt": "0", "completion": "0", "request": "0.002"}});
+        assert!(!is_openrouter_free(&request_fee));
+        // OpenRouter's auto-router lists -1 (variable price).
+        let variable =
+            json!({"id": "openrouter/auto", "pricing": {"prompt": "-1", "completion": "-1"}});
+        assert!(!is_openrouter_free(&variable));
+        assert!(is_openrouter_free(&json!({"id": "c:free"})));
+        assert!(!is_openrouter_free(&json!({"id": "d/paid"})));
     }
 
     #[test]

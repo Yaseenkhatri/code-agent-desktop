@@ -21,7 +21,16 @@ const TOOL_LABELS: Record<string, string> = {
   run_command: "Ran",
 };
 
-function Item({ item, onResolve }: { item: ChatItem; onResolve: Props["onResolve"] }) {
+function Item({
+  item,
+  onResolve,
+  onContinue,
+}: {
+  item: ChatItem;
+  onResolve: Props["onResolve"];
+  /** Set only on the last item while idle, so the button never repeats. */
+  onContinue?: () => void;
+}) {
   switch (item.kind) {
     case "user":
       return (
@@ -61,6 +70,14 @@ function Item({ item, onResolve }: { item: ChatItem; onResolve: Props["onResolve
           }`}
         >
           {item.text}
+          {item.canContinue && onContinue && (
+            <button
+              onClick={onContinue}
+              className="ml-3 rounded bg-sky-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-sky-500"
+            >
+              Continue
+            </button>
+          )}
         </div>
       );
   }
@@ -89,7 +106,12 @@ export function ChatView({ items, busy, status, disabled, placeholder, onSend, o
           </div>
         )}
         {items.map((item, i) => (
-          <Item key={i} item={item} onResolve={onResolve} />
+          <Item
+            key={i}
+            item={item}
+            onResolve={onResolve}
+            onContinue={i === items.length - 1 && !busy ? () => onSend("continue") : undefined}
+          />
         ))}
         {busy && status && <div className="animate-pulse text-xs text-zinc-500">{status}</div>}
         <div ref={bottom} />

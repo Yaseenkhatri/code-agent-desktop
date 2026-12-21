@@ -21,6 +21,8 @@ use crate::tools::checkpoint::{Checkpoints, RestoreReport};
 use crate::tools::{edit, fs_tools, shell_tool};
 
 const MAX_STEPS: usize = 30;
+/// Most files one `read_file` call may read.
+const MAX_FILES_PER_READ: usize = 5;
 const MAX_TOOL_OUTPUT: usize = 12_000;
 /// Old tool outputs are trimmed once the conversation passes this size,
 /// so it keeps fitting free-tier per-minute token limits.
@@ -325,7 +327,7 @@ async fn agent_loop(
         }
     }
     Err(format!(
-        "Stopped after {MAX_STEPS} steps. Send a message to continue."
+        "Stopped after {MAX_STEPS} steps. Click Continue (or send a message) to keep going."
     ))
 }
 
@@ -361,10 +363,41 @@ async fn execute_tool(
                 .map_err(|e| e.to_string())
         }
         "read_file" => {
-            let rel = required("path")?;
-            let line = |name: &str| args.get(name).and_then(Value::as_u64).map(|n| n as usize);
-            fs_tools::read_file(&resolve(rel)?, rel, line("start_line"), line("end_line"))
-                .map_err(|e| e.to_string())
+            let paths = read_file_paths(&args);
+            if paths.len() <= 1 {
+                let rel = paths
+                    .first()
+                    .map(String::as_str)
+                    .ok_or("missing required argument `path`")?;
+                let line = |name: &str| args.get(name).and_then(Value::as_u64).map(|n| n as usize);
+                return fs_tools::read_file(
+                    &resolve(rel)?,
+                    rel,
+                    line("start_line"),
+                    line("end_line"),
+                )
+                .map_err(|e| e.to_string());
+            }
+            // Several files in one step: each still goes through the path guard.
+            let mut out = String::new();
+            for rel in paths.iter().take(MAX_FILES_PER_READ) {
+                let text = resolve(rel).and_then(|p| {
+                    fs_tools::read_file(&p, rel, None, None).map_err(|e| e.to_string())
+                });
+                let body = text.unwrap_or_else(|e| format!("Error: {e}"));
+                out.push_str(&format!(
+                    "=== {rel} ===
+{body}
+
+"
+                ));
+            }
+            if paths.len() > MAX_FILES_PER_READ {
+                out.push_str(&format!(
+                    "Only the first {MAX_FILES_PER_READ} files were read. Ask for the rest in another call."
+                ));
+            }
+            Ok(out)
         }
         "edit_file" => {
             let rel = required("path")?;
@@ -498,6 +531,29 @@ fn compact(messages: &mut [Message]) {
     }
 }
 
+/// Files a `read_file` call asks for: `path` if given, then `paths`.
+fn read_file_paths(args: &Value) -> Vec<String> {
+    let mut paths: Vec<String> = args
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|p| !p.trim().is_empty())
+        .map(String::from)
+        .into_iter()
+        .collect();
+    for p in args
+        .get("paths")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if !p.trim().is_empty() && !paths.iter().any(|q| q == p) {
+            paths.push(p.to_string());
+        }
+    }
+    paths
+}
+
 fn summarize_call(call: &ToolCall) -> String {
     let args = repair_json(&call.function.arguments).unwrap_or_default();
     let pick = |k: &str| {
@@ -508,6 +564,7 @@ fn summarize_call(call: &ToolCall) -> String {
     };
     match call.function.name.as_str() {
         "search" => format!("\"{}\"", pick("pattern")),
+        "read_file" => read_file_paths(&args).join(", "),
         "run_command" => pick("command"),
         "list_files" => {
             let p = pick("path");
@@ -556,6 +613,7 @@ fn system_prompt(workspace: &Path) -> String {
          Tools: list_files, search, read_file, edit_file, run_command.\n\
          Rules:\n\
          - Find code with search, then read_file the part you will change before editing it.\n\
+         - To read several related files, pass them together in one read_file call (`paths`).\n\
          - edit_file replaces one exact block. `search` must be copied exactly from the file, \
          including indentation, and must match only one place. Keep it short: the lines that \
          change plus one or two lines of context. To create a file, use an empty `search`.\n\
@@ -598,13 +656,18 @@ fn tool_definitions() -> Value {
         ),
         tool(
             "read_file",
-            "Read a file with line numbers (max 400 lines per call).",
+            "Read files with line numbers (max 400 lines each). Use `path` for one file,              or `paths` to read up to 5 related files in one call.",
             json!({
-                "path": { "type": "string" },
-                "start_line": { "type": "integer" },
-                "end_line": { "type": "integer" }
+                "path": { "type": "string", "description": "One file to read." },
+                "paths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Up to 5 files to read at once (whole files)."
+                },
+                "start_line": { "type": "integer", "description": "With `path` only." },
+                "end_line": { "type": "integer", "description": "With `path` only." }
             }),
-            &["path"],
+            &[],
         ),
         tool(
             "edit_file",
@@ -628,6 +691,16 @@ fn tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_file_paths_merges_path_and_paths() {
+        assert_eq!(read_file_paths(&json!({"path": "a.rs"})), ["a.rs"]);
+        assert_eq!(
+            read_file_paths(&json!({"path": "a.rs", "paths": ["b.rs", "a.rs", " ", "c.rs"]})),
+            ["a.rs", "b.rs", "c.rs"]
+        );
+        assert!(read_file_paths(&json!({})).is_empty());
+    }
 
     #[test]
     fn compacts_old_tool_output_only() {

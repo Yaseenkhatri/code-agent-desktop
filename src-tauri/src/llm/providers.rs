@@ -324,7 +324,10 @@ pub async fn identify_key(http: &reqwest::Client, key: &str) -> Result<Provider,
 
 /// Default chain order: Groq (fast, generous free tier), then OpenRouter free
 /// models (largest context first), then local Ollama.
-pub fn build_chain(mut discovered: Vec<ModelCandidate>, max: usize) -> Vec<ModelCandidate> {
+pub fn build_chain(
+    mut discovered: Vec<ModelCandidate>,
+    per_provider: usize,
+) -> Vec<ModelCandidate> {
     let rank = |p: Provider| match p {
         Provider::Groq => 0,
         Provider::OpenRouter => 1,
@@ -332,7 +335,12 @@ pub fn build_chain(mut discovered: Vec<ModelCandidate>, max: usize) -> Vec<Model
         Provider::OpenAI => 3,
     };
     discovered.sort_by_key(|c| rank(c.provider)); // stable: keeps per-provider order
-    discovered.truncate(max);
+    let mut taken: std::collections::HashMap<Provider, usize> = std::collections::HashMap::new();
+    discovered.retain(|c| {
+        let n = taken.entry(c.provider).or_default();
+        *n += 1;
+        *n <= per_provider
+    });
     discovered
 }
 
@@ -453,5 +461,23 @@ mod tests {
         );
         let order: Vec<&str> = chain.iter().map(|m| m.model.as_str()).collect();
         assert_eq!(order, ["g", "r", "o"]);
+    }
+
+    #[test]
+    fn chain_keeps_every_provider_when_one_has_many_models() {
+        let c = |provider, model: String| ModelCandidate {
+            provider,
+            model,
+            context_window: 32_000,
+            supports_tools: true,
+        };
+        let mut found: Vec<ModelCandidate> = (0..20)
+            .map(|i| c(Provider::Groq, format!("g{i}")))
+            .collect();
+        found.push(c(Provider::OpenRouter, "r0".into()));
+        let chain = build_chain(found, 8);
+        assert_eq!(chain.len(), 9);
+        assert_eq!(chain[0].model, "g0");
+        assert_eq!(chain[8].model, "r0", "OpenRouter must survive the cap");
     }
 }

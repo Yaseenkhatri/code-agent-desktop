@@ -320,10 +320,13 @@ async fn agent_loop(
                     ok,
                 },
             );
-            messages.push(Message::tool_result(
-                &call.id,
-                truncate(&output, MAX_TOOL_OUTPUT),
-            ));
+            let output = truncate(&output, MAX_TOOL_OUTPUT);
+            let output = if ok && call.function.name == "read_file" {
+                dedupe_read(messages, &summarize_call(call), output)
+            } else {
+                output
+            };
+            messages.push(Message::tool_result(&call.id, output));
         }
     }
     Err(format!(
@@ -531,6 +534,23 @@ fn compact(messages: &mut [Message]) {
     }
 }
 
+/// Small models often re-read a file they already have, especially after
+/// a model switch. If the exact same output is still in the conversation
+/// (not trimmed by compaction), send a short note instead. A file that
+/// changed produces different output, so it is always sent again.
+fn dedupe_read(messages: &[Message], files: &str, output: String) -> String {
+    let seen = messages
+        .iter()
+        .any(|m| m.role == "tool" && m.content.as_deref() == Some(output.as_str()));
+    if seen {
+        format!(
+            "Already read {files} earlier in this conversation, and it has not changed since.              Use that copy instead of reading it again."
+        )
+    } else {
+        output
+    }
+}
+
 /// Files a `read_file` call asks for: `path` if given, then `paths`.
 fn read_file_paths(args: &Value) -> Vec<String> {
     let mut paths: Vec<String> = args
@@ -691,6 +711,15 @@ fn tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_identical_read_becomes_a_note() {
+        let history = vec![Message::tool_result("c1", "1: fn main() {}")];
+        let again = dedupe_read(&history, "main.rs", "1: fn main() {}".into());
+        assert!(again.starts_with("Already read main.rs"), "{again}");
+        let changed = dedupe_read(&history, "main.rs", "1: fn main() { run(); }".into());
+        assert_eq!(changed, "1: fn main() { run(); }");
+    }
 
     #[test]
     fn read_file_paths_merges_path_and_paths() {

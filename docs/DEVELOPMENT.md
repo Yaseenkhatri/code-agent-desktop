@@ -145,10 +145,13 @@ cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 - OpenAI is paid and is never added automatically.
 - Order: Groq → OpenRouter → Ollama, at most 8 models from each provider, so one provider can't push the others (the fallback) out of the chain. Model names are never hardcoded; they change too often.
 
-**Picking a model** for each request: the first model in the chain that
-1. has a key (or is Ollama),
-2. is not cooling down,
-3. has a context window big enough for the estimated request size (characters ÷ 4, plus 2048 for the reply).
+**Your choices** (`ModelPrefs`, saved in the `model_prefs` setting): a **pinned** model is tried first, then models in **your order**, then the rest in default order (newly discovered models land there). Models you turn **off** are never picked.
+
+**Picking a model** for each request: the first model in that order that
+1. is not turned off,
+2. has a key (or is Ollama),
+3. is not cooling down,
+4. has a context window big enough for the estimated request size (characters ÷ 4, plus 2048 for the reply).
 
 **Text mode** (`llm/text_tools.rs`): a model without native tool support gets the tools as instructions in the system prompt and writes `<tool_call>` blocks, which the router parses back into tool calls. Tool-call text is hidden from the chat while streaming, and unreadable calls are sent back to the model to retry. The model panel labels these models "text mode".
 

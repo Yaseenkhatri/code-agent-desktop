@@ -33,7 +33,7 @@ export interface AddKeyResult {
   refresh: RefreshResult;
 }
 
-export type ModelState = "ready" | "cooling" | "no_key" | "auth_failed";
+export type ModelState = "ready" | "cooling" | "no_key" | "auth_failed" | "disabled";
 
 export interface ModelStatus {
   key: string;
@@ -43,6 +43,10 @@ export interface ModelStatus {
   /** False: the model runs tools in text mode. */
   supports_tools: boolean;
   state: ModelState;
+  /** Turned off by the user: never picked. */
+  disabled: boolean;
+  /** Pinned by the user: always tried first. */
+  pinned: boolean;
   cooldown_until: number | null;
   reason: string | null;
   active: boolean;
@@ -52,6 +56,13 @@ export interface ModelStatus {
   failures_today: number;
   remaining_requests: number | null;
   remaining_tokens: number | null;
+}
+
+/** The user's model chain choices; keys are "provider/model". */
+export interface ModelPrefs {
+  order: string[];
+  disabled: string[];
+  pinned: string | null;
 }
 
 export interface ApprovalRequest {
@@ -102,6 +113,8 @@ export const api = {
   removeApiKey: (provider: ProviderId) => invoke<RefreshResult>("remove_api_key", { provider }),
   refreshModels: () => invoke<RefreshResult>("refresh_models"),
   getModelStatus: () => invoke<ModelStatus[]>("get_model_status"),
+  getModelPrefs: () => invoke<ModelPrefs>("get_model_prefs"),
+  setModelPrefs: (prefs: ModelPrefs) => invoke<ModelStatus[]>("set_model_prefs", { prefs }),
   listSessions: (workspaceDir?: string) =>
     invoke<SessionSummary[]>("list_sessions", { workspaceDir: workspaceDir ?? null }),
   openSession: (sessionId: string) => invoke<OpenedSession>("open_session", { sessionId }),

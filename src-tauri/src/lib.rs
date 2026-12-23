@@ -39,6 +39,8 @@ pub fn run() {
             commands::remove_api_key,
             commands::refresh_models,
             commands::get_model_status,
+            commands::get_model_prefs,
+            commands::set_model_prefs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

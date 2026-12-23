@@ -23,6 +23,10 @@ use crate::tools::{edit, fs_tools, shell_tool};
 const MAX_STEPS: usize = 30;
 /// Most files one `read_file` call may read.
 const MAX_FILES_PER_READ: usize = 5;
+/// Sent after an unreadable text-mode tool call. Chat history hides these.
+const RETRY_TOOL_CALL: &str = "Write the tool call again as one <tool_call> block holding {\"name\": ..., \"arguments\": {...}}.";
+/// Most chats the history list returns.
+const MAX_HISTORY: i64 = 200;
 const MAX_TOOL_OUTPUT: usize = 12_000;
 /// Old tool outputs are trimmed once the conversation passes this size,
 /// so it keeps fitting free-tier per-minute token limits.
@@ -168,6 +172,163 @@ fn emit_checkpoints(app: &AppHandle, state: &AgentState) {
     let _ = app.emit("agent:checkpoints", count);
 }
 
+/// One entry of a reopened chat, as the chat view shows it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum HistoryItem {
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        name: String,
+        summary: String,
+        ok: bool,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct OpenedSession {
+    id: String,
+    workspace_dir: String,
+    items: Vec<HistoryItem>,
+}
+
+/// Past chats, most recently used first; `workspace_dir` limits them to
+/// one project folder.
+#[tauri::command]
+pub async fn list_sessions(
+    pool: State<'_, SqlitePool>,
+    workspace_dir: Option<String>,
+) -> Result<Vec<db::SessionSummary>, String> {
+    db::list_sessions(&pool, workspace_dir.as_deref(), MAX_HISTORY)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Reopens a past chat: the agent continues with its full conversation.
+/// Undo history is not restored; it starts empty.
+#[tauri::command]
+pub async fn open_session(
+    app: AppHandle,
+    state: State<'_, AgentState>,
+    pool: State<'_, SqlitePool>,
+    session_id: String,
+) -> Result<OpenedSession, String> {
+    if state.busy.load(Ordering::SeqCst) {
+        return Err("The agent is working. Wait or press Stop first.".into());
+    }
+    let workspace_dir = db::session_workspace(&pool, &session_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("That chat no longer exists.")?;
+    let workspace = PathBuf::from(&workspace_dir)
+        .canonicalize()
+        .map_err(|_| format!("The project folder of this chat is gone: {workspace_dir}"))?;
+
+    let saved: Option<Vec<Message>> = db::load_session_state(&pool, &session_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|json| serde_json::from_str(&json).ok());
+    let mut messages = match saved {
+        Some(m) => m,
+        // Chats from before full conversations were saved: prompts and
+        // replies only.
+        None => db::load_session_messages(&pool, &session_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter_map(|(role, text)| match role.as_str() {
+                "user" => Some(Message::user(text)),
+                "assistant" => Some(Message::assistant(text)),
+                _ => None,
+            })
+            .collect(),
+    };
+    // Always use the current system prompt.
+    messages.retain(|m| m.role != "system");
+    messages.insert(0, Message::system(system_prompt(&workspace)));
+
+    let items = history_items(&messages);
+    *state.conversation.lock().expect("conversation lock") = Conversation {
+        workspace: Some(workspace),
+        session_id: session_id.clone(),
+        messages,
+        checkpoints: Vec::new(),
+    };
+    emit_checkpoints(&app, &state);
+    Ok(OpenedSession {
+        id: session_id,
+        workspace_dir,
+        items,
+    })
+}
+
+/// Deletes a past chat. Deleting the open chat starts a new one.
+#[tauri::command]
+pub async fn delete_session(
+    state: State<'_, AgentState>,
+    pool: State<'_, SqlitePool>,
+    session_id: String,
+) -> Result<(), String> {
+    let is_open = state
+        .conversation
+        .lock()
+        .expect("conversation lock")
+        .session_id
+        == session_id;
+    if is_open {
+        if state.busy.load(Ordering::SeqCst) {
+            return Err("The agent is working in this chat. Wait or press Stop first.".into());
+        }
+        state.new_session(None);
+    }
+    db::delete_session(&pool, &session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Turns a stored conversation into what the chat view shows: prompts,
+/// replies, and one line per tool call. System prompts, tool output and
+/// the agent's own retry prompts are left out.
+fn history_items(messages: &[Message]) -> Vec<HistoryItem> {
+    let failed: std::collections::HashSet<&str> = messages
+        .iter()
+        .filter(|m| {
+            m.role == "tool"
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("Error:"))
+        })
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
+    let mut items = Vec::new();
+    for m in messages {
+        let text = m.content.as_deref().unwrap_or_default().trim();
+        match m.role.as_str() {
+            "user" if !text.is_empty() && !text.ends_with(RETRY_TOOL_CALL) => {
+                items.push(HistoryItem::User { text: text.into() })
+            }
+            "assistant" => {
+                if !text.is_empty() && text != "(tool call)" {
+                    items.push(HistoryItem::Assistant { text: text.into() });
+                }
+                for call in m.tool_calls.iter().flatten() {
+                    items.push(HistoryItem::Tool {
+                        name: call.function.name.clone(),
+                        summary: summarize_call(call),
+                        ok: !failed.contains(call.id.as_str()),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    items
+}
+
 /// Main entry point called by React when the user sends a prompt.
 #[tauri::command]
 pub async fn run_agent_turn(
@@ -218,6 +379,12 @@ pub async fn run_agent_turn(
     .await;
 
     let result = agent_loop(&app, &state, &router, &workspace, &mut messages).await;
+
+    // Saved even when the turn failed, so a reopened chat has everything
+    // the agent had read and done.
+    if let Ok(json) = serde_json::to_string(&messages) {
+        let _ = db::save_session_state(&pool, &session_id, &json, now_ms()).await;
+    }
 
     state
         .conversation
@@ -292,8 +459,7 @@ async fn agent_loop(
                 last.content = Some("(tool call)".into());
             }
             messages.push(Message::user(format!(
-                "{}\nWrite the tool call again as one <tool_call> block holding \
-                 {{\"name\": ..., \"arguments\": {{...}}}}.",
+                "{}\n{RETRY_TOOL_CALL}",
                 completion.tool_errors.join("\n")
             )));
             continue;
@@ -544,7 +710,7 @@ fn dedupe_read(messages: &[Message], files: &str, output: String) -> String {
         .any(|m| m.role == "tool" && m.content.as_deref() == Some(output.as_str()));
     if seen {
         format!(
-            "Already read {files} earlier in this conversation, and it has not changed since.              Use that copy instead of reading it again."
+            "Already read {files} earlier in this conversation, and it has not changed since. Use that copy instead of reading it again."
         )
     } else {
         output
@@ -711,6 +877,56 @@ fn tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_shows_prompts_replies_and_tool_lines() {
+        let call = |id: &str, args: &str| ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: crate::llm::FunctionCall {
+                name: "read_file".into(),
+                arguments: args.into(),
+            },
+        };
+        let messages = vec![
+            Message::system("prompt"),
+            Message::user("Fix main"),
+            Message {
+                role: "assistant".into(),
+                content: Some("(tool call)".into()),
+                tool_calls: Some(vec![
+                    call("c1", r#"{"path":"a.rs"}"#),
+                    call("c2", r#"{"path":"b.rs"}"#),
+                ]),
+                tool_call_id: None,
+            },
+            Message::tool_result("c1", "1: fn main() {}"),
+            Message::tool_result("c2", "Error: file not found"),
+            Message::user(format!("Could not read this tool call.\n{RETRY_TOOL_CALL}")),
+            Message::assistant("Fixed it."),
+        ];
+        assert_eq!(
+            history_items(&messages),
+            [
+                HistoryItem::User {
+                    text: "Fix main".into()
+                },
+                HistoryItem::Tool {
+                    name: "read_file".into(),
+                    summary: "a.rs".into(),
+                    ok: true
+                },
+                HistoryItem::Tool {
+                    name: "read_file".into(),
+                    summary: "b.rs".into(),
+                    ok: false
+                },
+                HistoryItem::Assistant {
+                    text: "Fixed it.".into()
+                },
+            ]
+        );
+    }
 
     #[test]
     fn repeated_identical_read_becomes_a_note() {

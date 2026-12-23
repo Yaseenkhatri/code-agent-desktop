@@ -230,7 +230,7 @@ Add `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` statements to `S
 
 **Next (v0.2 candidates):**
 - Reorder or disable models in the chain from the UI
-- Reopen past chats (messages are already saved)
+- Reopen past chats: backend done (`list_sessions`, `open_session`, `delete_session`; full conversation saved in `session_state`); sidebar next
 - Show token and rate-limit warnings before a request is sent
 - Code signing for Windows and macOS installers
 

@@ -8,7 +8,7 @@ Code Agent Desktop is an open-source (MIT), local-first, cross-platform AI codin
 - **Desktop Shell & Backend:** Tauri v2 (`src-tauri/`) written in **Rust** (`edition = "2024"`).
 - **Frontend UI:** **React + TypeScript + Vite + Tailwind CSS v4** (`src/`).
 - **Local Persistence:** **SQLite** (`agent.db` in the OS app-data directory) via **`sqlx`** runtime queries: sessions, messages, settings, per-model daily usage, and rate-limit cooldowns.
-- **AI Inference:** Bring-Your-Own-Key, OpenAI-compatible streaming (**Groq**, **OpenRouter** free models, local **Ollama**; **OpenAI** is paid and used only when the user turns on *Allow paid models*). API keys live in the OS keychain (`keyring`), never in SQLite.
+- **AI Inference:** Bring-Your-Own-Key, OpenAI-compatible streaming (**Groq**, **OpenRouter** free models, local **Ollama**, up to 3 user-added OpenAI-compatible providers; **OpenAI** is paid and used only when the user turns on *Allow paid models*). API keys live in the OS keychain (`keyring`), never in SQLite.
 - **Free-model router:** an ordered chain of free models built from each provider's live `/models` list. Each request goes to the first model that has a key, is not cooling down, and fits the request size. Rate limits (429 / quota headers), oversized requests, bad keys, and server errors switch to the next model automatically. Cooldowns persist across restarts.
 - **Edits:** the model sends search/replace blocks (`edit_file`); the app builds the diff for the approval card. Matching falls back to whitespace- and indentation-insensitive matching.
 - **Undo:** every edit or command is preceded by a checkpoint in a *shadow* git repo (app-data dir), so the user's own `.git` is never touched.

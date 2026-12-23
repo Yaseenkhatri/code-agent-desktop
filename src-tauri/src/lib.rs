@@ -51,6 +51,9 @@ pub fn run() {
             commands::get_model_prefs,
             commands::set_model_prefs,
             commands::set_allow_paid_models,
+            commands::list_custom_providers,
+            commands::save_custom_provider,
+            commands::remove_custom_provider,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -13,15 +13,25 @@ pub enum Provider {
     OpenRouter,
     OpenAI,
     Ollama,
+    /// User-added OpenAI-compatible services (name, address and optional
+    /// key in the `custom_providers` setting and the keychain).
+    Custom1,
+    Custom2,
+    Custom3,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 4] = [
+    pub const ALL: [Provider; 7] = [
         Provider::Groq,
         Provider::OpenRouter,
         Provider::OpenAI,
         Provider::Ollama,
+        Provider::Custom1,
+        Provider::Custom2,
+        Provider::Custom3,
     ];
+
+    pub const CUSTOM: [Provider; 3] = [Provider::Custom1, Provider::Custom2, Provider::Custom3];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -29,6 +39,9 @@ impl Provider {
             Provider::OpenRouter => "openrouter",
             Provider::OpenAI => "openai",
             Provider::Ollama => "ollama",
+            Provider::Custom1 => "custom1",
+            Provider::Custom2 => "custom2",
+            Provider::Custom3 => "custom3",
         }
     }
 
@@ -36,13 +49,20 @@ impl Provider {
         Self::ALL.into_iter().find(|p| p.id() == id)
     }
 
+    /// Built-in address. Custom providers have none: theirs is saved by
+    /// the user (`ModelRouter::base_url`).
     pub fn base_url(self) -> &'static str {
         match self {
             Provider::Groq => "https://api.groq.com/openai/v1",
             Provider::OpenRouter => "https://openrouter.ai/api/v1",
             Provider::OpenAI => "https://api.openai.com/v1",
             Provider::Ollama => "http://localhost:11434/v1",
+            Provider::Custom1 | Provider::Custom2 | Provider::Custom3 => "",
         }
+    }
+
+    pub fn is_custom(self) -> bool {
+        Self::CUSTOM.contains(&self)
     }
 
     pub fn label(self) -> &'static str {
@@ -51,6 +71,7 @@ impl Provider {
             Provider::OpenRouter => "OpenRouter",
             Provider::OpenAI => "OpenAI",
             Provider::Ollama => "Ollama",
+            Provider::Custom1 | Provider::Custom2 | Provider::Custom3 => "Custom provider",
         }
     }
 
@@ -59,8 +80,14 @@ impl Provider {
         self == Provider::OpenAI
     }
 
-    /// Ollama runs locally and needs no key.
+    /// A key is required to use it. Ollama runs locally; for custom
+    /// providers the key is optional (local servers often have none).
     pub fn needs_key(self) -> bool {
+        !matches!(self, Provider::Ollama) && !self.is_custom()
+    }
+
+    /// A key may be stored for it.
+    pub fn takes_key(self) -> bool {
         self != Provider::Ollama
     }
 }
@@ -92,11 +119,12 @@ const MIN_TEXT_MODE_CONTEXT: u64 = 16_000;
 pub async fn discover(
     http: &reqwest::Client,
     provider: Provider,
+    base_url: &str,
     key: Option<&str>,
 ) -> Result<Vec<ModelCandidate>, String> {
     let url = match provider {
         Provider::Ollama => "http://localhost:11434/api/tags".to_string(),
-        _ => format!("{}/models", provider.base_url()),
+        _ => format!("{}/models", base_url.trim_end_matches('/')),
     };
     let mut req = http.get(&url);
     if let Some(k) = key {
@@ -203,6 +231,23 @@ pub fn parse_models(provider: Provider, body: &Value) -> Vec<ModelCandidate> {
             .collect(),
         // OpenAI's list has no context sizes or capabilities, so chat models
         // are recognised by what they are not.
+        Provider::Custom1 | Provider::Custom2 | Provider::Custom3 => body["data"]
+            .as_array()
+            .unwrap_or(&empty)
+            .iter()
+            .filter_map(|m| {
+                let id = m["id"].as_str()?;
+                is_chat_model(id).then(|| ModelCandidate {
+                    provider,
+                    model: id.to_string(),
+                    context_window: custom_context(m),
+                    // Native tools unless the provider says otherwise.
+                    supports_tools: m["supported_parameters"]
+                        .as_array()
+                        .is_none_or(|ps| ps.iter().any(|p| p.as_str() == Some("tools"))),
+                })
+            })
+            .collect(),
         Provider::OpenAI => body["data"]
             .as_array()
             .unwrap_or(&empty)
@@ -244,6 +289,23 @@ fn has_tools_param(m: &Value) -> bool {
 }
 
 /// Filters out speech, embedding, moderation and image models.
+/// Context assumed for a custom provider's model that doesn't report one.
+const CUSTOM_DEFAULT_CONTEXT: u64 = 32_000;
+
+/// Reads the context size the way different OpenAI-compatible servers name
+/// it (OpenRouter, Groq, Mistral, vLLM).
+fn custom_context(m: &Value) -> u64 {
+    [
+        "context_length",
+        "context_window",
+        "max_context_length",
+        "max_model_len",
+    ]
+    .iter()
+    .find_map(|k| m[*k].as_u64())
+    .unwrap_or(CUSTOM_DEFAULT_CONTEXT)
+}
+
 /// Context assumed for OpenAI chat models, whose list doesn't report it.
 const OPENAI_CONTEXT: u64 = 128_000;
 
@@ -365,7 +427,10 @@ pub fn default_rank(p: Provider) -> usize {
         Provider::Groq => 0,
         Provider::OpenRouter => 1,
         Provider::Ollama => 2,
-        Provider::OpenAI => 3,
+        Provider::Custom1 => 3,
+        Provider::Custom2 => 4,
+        Provider::Custom3 => 5,
+        Provider::OpenAI => 6,
     }
 }
 
@@ -470,6 +535,31 @@ mod tests {
             .map(|m| m.model)
             .collect();
         assert_eq!(ids, ["gpt-next", "o-mini"]);
+    }
+
+    #[test]
+    fn custom_provider_reads_context_and_tools() {
+        let body = json!({"data": [
+            {"id": "big-model", "max_model_len": 65536},
+            {"id": "plain-model"},
+            {"id": "no-tools", "context_length": 8000, "supported_parameters": ["temperature"]},
+            {"id": "text-embedding-small"}
+        ]});
+        let models = parse_models(Provider::Custom2, &body);
+        let got: Vec<(&str, u64, bool)> = models
+            .iter()
+            .map(|m| (m.model.as_str(), m.context_window, m.supports_tools))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("big-model", 65536, true),
+                ("plain-model", CUSTOM_DEFAULT_CONTEXT, true),
+                ("no-tools", 8000, false),
+            ]
+        );
+        assert_eq!(Provider::from_id("custom2"), Some(Provider::Custom2));
+        assert!(!Provider::Custom1.needs_key() && Provider::Custom1.takes_key());
     }
 
     #[test]

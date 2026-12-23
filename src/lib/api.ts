@@ -1,7 +1,7 @@
 // Typed wrappers around the Rust commands in src-tauri/src/{agent,commands}.rs.
 import { invoke } from "@tauri-apps/api/core";
 
-export type ProviderId = "groq" | "openrouter" | "openai" | "ollama";
+export type ProviderId = "groq" | "openrouter" | "openai" | "ollama" | "custom1" | "custom2" | "custom3";
 
 export interface ProviderInfo {
   id: ProviderId;
@@ -102,6 +102,21 @@ export interface OpenedSession {
   items: HistoryItem[];
 }
 
+/** A user-added OpenAI-compatible provider. */
+export interface CustomProviderInfo {
+  id: ProviderId;
+  name: string;
+  base_url: string;
+  has_key: boolean;
+}
+
+export interface SaveCustomResult {
+  id: ProviderId;
+  /** Chat models the provider lists. */
+  models: number;
+  refresh: RefreshResult;
+}
+
 export interface RestoreReport {
   restored: string[];
   deleted: string[];
@@ -117,6 +132,16 @@ export const api = {
   undo: () => invoke<RestoreReport>("undo_last_change"),
   setAutoApproveEdits: (enabled: boolean) => invoke<void>("set_auto_approve_edits", { enabled }),
   setAllowPaidModels: (enabled: boolean) => invoke<RefreshResult>("set_allow_paid_models", { enabled }),
+  listCustomProviders: () => invoke<CustomProviderInfo[]>("list_custom_providers"),
+  /** `id` omitted adds a provider; `key` omitted keeps the saved key, "" removes it. */
+  saveCustomProvider: (p: { id?: ProviderId; name: string; baseUrl: string; key?: string }) =>
+    invoke<SaveCustomResult>("save_custom_provider", {
+      id: p.id ?? null,
+      name: p.name,
+      baseUrl: p.baseUrl,
+      key: p.key ?? null,
+    }),
+  removeCustomProvider: (id: ProviderId) => invoke<RefreshResult>("remove_custom_provider", { id }),
   getSettings: () => invoke<Settings>("get_settings"),
   addApiKey: (key: string) => invoke<AddKeyResult>("add_api_key", { key }),
   removeApiKey: (provider: ProviderId) => invoke<RefreshResult>("remove_api_key", { provider }),
@@ -138,6 +163,9 @@ export const PROVIDER_LABELS: Record<ProviderId, string> = {
   openrouter: "OpenRouter",
   openai: "OpenAI",
   ollama: "Ollama (local)",
+  custom1: "Custom 1",
+  custom2: "Custom 2",
+  custom3: "Custom 3",
 };
 
 export const PROVIDER_KEY_URLS: Partial<Record<ProviderId, string>> = {

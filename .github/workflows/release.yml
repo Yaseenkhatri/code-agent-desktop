@@ -40,6 +40,10 @@ jobs:
 
     runs-on: ${{ matrix.platform }}
     env:
+      # Lighter release build than fat LTO, also when rebuilding an older tag
+      # whose Cargo.toml still asks for it (env overrides the profile).
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
       # A manual run may build one platform; the others skip every step.
       SELECTED: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == matrix.os }}
       TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}

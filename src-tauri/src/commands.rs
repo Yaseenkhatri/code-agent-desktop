@@ -114,3 +114,67 @@ pub async fn set_allow_paid_models(
 ) -> Result<RefreshResult, String> {
     router.set_allow_paid(enabled).await
 }
+
+#[derive(Serialize)]
+pub struct CustomProviderInfo {
+    id: &'static str,
+    name: String,
+    base_url: String,
+    has_key: bool,
+}
+
+#[tauri::command]
+pub fn list_custom_providers(router: State<'_, ModelRouter>) -> Vec<CustomProviderInfo> {
+    router
+        .custom_providers()
+        .into_iter()
+        .map(|c| CustomProviderInfo {
+            id: c.id.id(),
+            has_key: router.keys.get(c.id).is_some(),
+            name: c.name,
+            base_url: c.base_url,
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+pub struct SaveCustomResult {
+    id: &'static str,
+    /// Chat models the provider lists.
+    models: usize,
+    refresh: RefreshResult,
+}
+
+/// Adds (`id` empty) or updates a custom OpenAI-compatible provider after
+/// checking its model list. `key`: omitted keeps the saved key, empty
+/// removes it.
+#[tauri::command]
+pub async fn save_custom_provider(
+    id: Option<String>,
+    name: String,
+    base_url: String,
+    key: Option<String>,
+    router: State<'_, ModelRouter>,
+) -> Result<SaveCustomResult, String> {
+    let id = match id.as_deref() {
+        Some(id) => Some(Provider::from_id(id).ok_or("unknown provider")?),
+        None => None,
+    };
+    let (id, models, refresh) = router.save_custom(id, &name, &base_url, key).await?;
+    Ok(SaveCustomResult {
+        id: id.id(),
+        models,
+        refresh,
+    })
+}
+
+#[tauri::command]
+pub async fn remove_custom_provider(
+    id: String,
+    router: State<'_, ModelRouter>,
+) -> Result<RefreshResult, String> {
+    let id = Provider::from_id(&id)
+        .filter(|p| p.is_custom())
+        .ok_or("unknown custom provider")?;
+    router.remove_custom(id).await
+}

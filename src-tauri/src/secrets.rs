@@ -16,7 +16,7 @@ pub struct KeyStore {
 
 impl KeyStore {
     pub fn get(&self, provider: Provider) -> Option<String> {
-        if !provider.needs_key() {
+        if !provider.takes_key() {
             return None;
         }
         let mut cache = self.cache.lock().expect("key cache poisoned");

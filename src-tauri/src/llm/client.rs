@@ -46,6 +46,7 @@ pub fn build_http_client() -> reqwest::Client {
 pub async fn stream_chat(
     http: &reqwest::Client,
     candidate: &ModelCandidate,
+    base_url: &str,
     api_key: Option<&str>,
     messages: &[Message],
     tools: Option<&Value>,
@@ -71,7 +72,7 @@ pub async fn stream_chat(
         body["tool_choice"] = json!("auto");
     }
 
-    let url = format!("{}/chat/completions", candidate.provider.base_url());
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let mut req = http.post(url).json(&body);
     if let Some(k) = api_key {
         req = req.bearer_auth(k);

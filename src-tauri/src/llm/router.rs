@@ -23,9 +23,9 @@ use crate::secrets::KeyStore;
 
 /// Tokens reserved for the model's reply when checking context fit.
 const OUTPUT_RESERVE: u64 = 2048;
-/// Most models each provider contributes, so one provider with many free
-/// models (Groq) can't push the others (the fallback) out of the chain.
-const MAX_PER_PROVIDER: usize = 8;
+/// Safety limit on models per provider. Every free model is listed; the
+/// panel groups them by provider, so no provider can push another out.
+const MAX_PER_PROVIDER: usize = 100;
 
 /// Events the router reports while serving one request.
 #[derive(Debug, Clone)]
@@ -75,6 +75,97 @@ fn backoff_until(provider_until: i64, strikes: u32, now: i64) -> i64 {
     provider_until.max(now + floor)
 }
 
+/// A user-added OpenAI-compatible service. The key, if any, lives in the
+/// keychain under the slot's id.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub struct CustomProvider {
+    pub id: Provider,
+    pub name: String,
+    pub base_url: String,
+}
+
+/// Checks a custom provider's name and address; returns them cleaned.
+fn validate_custom(name: &str, base_url: &str) -> Result<(String, String), String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 40 {
+        return Err("Give the provider a name of 1 to 40 characters.".into());
+    }
+    let url = base_url.trim().trim_end_matches('/');
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or("The address must start with https:// (or http:// for a local server).")?;
+    if rest.is_empty() || rest.contains(char::is_whitespace) {
+        return Err("That address doesn't look right. Example: https://api.example.com/v1".into());
+    }
+    Ok((name.to_string(), url.to_string()))
+}
+
+/// The user's choices about the model chain, saved in the `model_prefs`
+/// setting. Keys are `provider/model`. Models the user hasn't placed keep
+/// their default order after the placed ones, so newly discovered models
+/// still show up.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ModelPrefs {
+    /// Preferred order, first is tried first.
+    pub order: Vec<String>,
+    /// Models never picked.
+    pub disabled: Vec<String>,
+    /// Always tried before every other model.
+    pub pinned: Option<String>,
+    /// Preferred provider order; providers not listed follow in the
+    /// default order (Groq, OpenRouter, Ollama).
+    pub provider_order: Vec<Provider>,
+    /// Providers turned off as a whole: none of their models are picked.
+    pub disabled_providers: Vec<Provider>,
+}
+
+impl ModelPrefs {
+    /// A pinned model is never also off, and lists hold no duplicates.
+    fn normalized(mut self) -> Self {
+        let mut seen = HashSet::new();
+        self.order.retain(|k| seen.insert(k.clone()));
+        let mut seen = HashSet::new();
+        self.disabled.retain(|k| seen.insert(k.clone()));
+        let mut seen = HashSet::new();
+        self.provider_order.retain(|p| seen.insert(*p));
+        let mut seen = HashSet::new();
+        self.disabled_providers.retain(|p| seen.insert(*p));
+        if let Some(p) = &self.pinned {
+            self.disabled.retain(|k| k != p);
+        }
+        self
+    }
+}
+
+/// The chain in the order the user chose: the pinned model, then each
+/// provider in the user's provider order, and within a provider the models
+/// they placed, then the rest in default order (stable sort).
+pub fn apply_prefs(chain: &[ModelCandidate], prefs: &ModelPrefs) -> Vec<ModelCandidate> {
+    let provider_rank = |p: Provider| {
+        prefs
+            .provider_order
+            .iter()
+            .position(|q| *q == p)
+            .unwrap_or(Provider::ALL.len() + providers::default_rank(p))
+    };
+    let mut ordered = chain.to_vec();
+    ordered.sort_by_key(|c| {
+        let key = c.key();
+        (
+            prefs.pinned.as_deref() != Some(key.as_str()),
+            provider_rank(c.provider),
+            prefs
+                .order
+                .iter()
+                .position(|k| *k == key)
+                .unwrap_or(usize::MAX),
+        )
+    });
+    ordered
+}
+
 /// Per-model status for the usage panel.
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelStatus {
@@ -84,8 +175,14 @@ pub struct ModelStatus {
     pub context_window: u64,
     /// False for models that run tools in text mode.
     pub supports_tools: bool,
-    /// "ready" | "cooling" | "no_key" | "auth_failed"
+    /// "ready" | "cooling" | "no_key" | "auth_failed" | "disabled"
     pub state: &'static str,
+    /// Turned off by the user: never picked.
+    pub disabled: bool,
+    /// Pinned by the user: always tried first.
+    pub pinned: bool,
+    /// The whole provider is turned off.
+    pub provider_disabled: bool,
     pub cooldown_until: Option<i64>,
     pub reason: Option<String>,
     pub active: bool,
@@ -107,7 +204,12 @@ pub struct ModelRouter {
     http: reqwest::Client,
     pool: SqlitePool,
     pub keys: KeyStore,
+    /// Default order from discovery; `chain()` applies the user's prefs.
     chain: RwLock<Vec<ModelCandidate>>,
+    prefs: RwLock<ModelPrefs>,
+    custom: RwLock<Vec<CustomProvider>>,
+    /// Off by default: paid providers (OpenAI) are neither listed nor used.
+    allow_paid: std::sync::atomic::AtomicBool,
     limits: Mutex<HashMap<String, LimitState>>,
     auth_failed: Mutex<HashSet<Provider>>,
     active: Mutex<Option<String>>,
@@ -120,6 +222,18 @@ fn today(now: i64) -> i64 {
 impl ModelRouter {
     pub async fn load(pool: SqlitePool) -> Result<Self, sqlx::Error> {
         let chain: Vec<ModelCandidate> = db::get_setting(&pool, "model_chain")
+            .await?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        let custom: Vec<CustomProvider> = db::get_setting(&pool, "custom_providers")
+            .await?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        let allow_paid = db::get_setting(&pool, "allow_paid_models")
+            .await?
+            .as_deref()
+            == Some("true");
+        let prefs: ModelPrefs = db::get_setting(&pool, "model_prefs")
             .await?
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
@@ -141,6 +255,9 @@ impl ModelRouter {
             pool,
             keys: KeyStore::default(),
             chain: RwLock::new(chain),
+            prefs: RwLock::new(prefs),
+            custom: RwLock::new(custom),
+            allow_paid: std::sync::atomic::AtomicBool::new(allow_paid),
             limits: Mutex::new(limits),
             auth_failed: Mutex::new(HashSet::new()),
             active: Mutex::new(None),
@@ -151,8 +268,130 @@ impl ModelRouter {
         &self.http
     }
 
+    /// The chain in the order the user chose (disabled models included).
     pub fn chain(&self) -> Vec<ModelCandidate> {
-        self.chain.read().expect("chain lock").clone()
+        let base = self.chain.read().expect("chain lock");
+        apply_prefs(&base, &self.prefs.read().expect("prefs lock"))
+    }
+
+    /// Where a provider's API lives: built in, or saved for a custom one.
+    pub fn base_url(&self, provider: Provider) -> Option<String> {
+        if provider.is_custom() {
+            self.custom
+                .read()
+                .expect("custom lock")
+                .iter()
+                .find(|c| c.id == provider)
+                .map(|c| c.base_url.clone())
+        } else {
+            Some(provider.base_url().to_string())
+        }
+    }
+
+    pub fn custom_providers(&self) -> Vec<CustomProvider> {
+        self.custom.read().expect("custom lock").clone()
+    }
+
+    async fn save_custom_list(&self, list: Vec<CustomProvider>) -> Result<(), String> {
+        let json = serde_json::to_string(&list).map_err(|e| e.to_string())?;
+        db::set_setting(&self.pool, "custom_providers", &json)
+            .await
+            .map_err(|e| e.to_string())?;
+        *self.custom.write().expect("custom lock") = list;
+        Ok(())
+    }
+
+    /// Adds or updates a custom provider. Its model list is fetched first:
+    /// if that fails nothing is saved. `key`: `None` keeps the saved key,
+    /// an empty string removes it. Returns the slot and how many models it has.
+    pub async fn save_custom(
+        &self,
+        id: Option<Provider>,
+        name: &str,
+        base_url: &str,
+        key: Option<String>,
+    ) -> Result<(Provider, usize, RefreshResult), String> {
+        let (name, base_url) = validate_custom(name, base_url)?;
+        let mut list = self.custom_providers();
+        let id = match id {
+            Some(id) if id.is_custom() => id,
+            Some(_) => return Err("Not a custom provider.".into()),
+            None => *Provider::CUSTOM
+                .iter()
+                .find(|p| !list.iter().any(|c| c.id == **p))
+                .ok_or("You can add up to 3 custom providers. Remove one first.")?,
+        };
+        let test_key = match &key {
+            Some(k) => Some(k.trim().to_string()).filter(|k| !k.is_empty()),
+            None => self.keys.get(id),
+        };
+        let models = providers::discover(&self.http, id, &base_url, test_key.as_deref())
+            .await
+            .map_err(|e| format!("Couldn't load the model list from {base_url}/models: {e}"))?;
+        if models.is_empty() {
+            return Err(format!(
+                "{base_url}/models answered, but lists no chat models."
+            ));
+        }
+        if let Some(k) = &key {
+            self.keys.set(id, k)?;
+        }
+        let entry = CustomProvider { id, name, base_url };
+        match list.iter_mut().find(|c| c.id == id) {
+            Some(existing) => *existing = entry,
+            None => list.push(entry),
+        }
+        self.save_custom_list(list).await?;
+        self.clear_auth_failure(id);
+        let refresh = self.refresh_models().await?;
+        Ok((id, models.len(), refresh))
+    }
+
+    /// Removes a custom provider, its key and its models.
+    pub async fn remove_custom(&self, id: Provider) -> Result<RefreshResult, String> {
+        let list: Vec<CustomProvider> = self
+            .custom_providers()
+            .into_iter()
+            .filter(|c| c.id != id)
+            .collect();
+        self.save_custom_list(list).await?;
+        self.keys.set(id, "")?;
+        self.refresh_models().await
+    }
+
+    pub fn allow_paid(&self) -> bool {
+        self.allow_paid.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Turns paid models on or off, then rebuilds the model list so they
+    /// appear or disappear.
+    pub async fn set_allow_paid(&self, enabled: bool) -> Result<RefreshResult, String> {
+        db::set_setting(
+            &self.pool,
+            "allow_paid_models",
+            if enabled { "true" } else { "false" },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        self.allow_paid
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        self.refresh_models().await
+    }
+
+    pub fn prefs(&self) -> ModelPrefs {
+        self.prefs.read().expect("prefs lock").clone()
+    }
+
+    /// Saves the user's order, off and pinned choices; they apply to the
+    /// next request.
+    pub async fn set_prefs(&self, prefs: ModelPrefs) -> Result<(), String> {
+        let prefs = prefs.normalized();
+        let json = serde_json::to_string(&prefs).map_err(|e| e.to_string())?;
+        db::set_setting(&self.pool, "model_prefs", &json)
+            .await
+            .map_err(|e| e.to_string())?;
+        *self.prefs.write().expect("prefs lock") = prefs;
+        Ok(())
     }
 
     /// Call after the user changes a key so a failed provider gets retried.
@@ -169,10 +408,15 @@ impl ModelRouter {
         let mut errors = Vec::new();
         for provider in Provider::ALL {
             let key = self.keys.get(provider);
-            if provider.needs_key() && key.is_none() {
+            if (provider.needs_key() && key.is_none()) || (provider.is_paid() && !self.allow_paid())
+            {
                 continue;
             }
-            match providers::discover(&self.http, provider, key.as_deref()).await {
+            // Custom slots without a saved provider are skipped.
+            let Some(base_url) = self.base_url(provider) else {
+                continue;
+            };
+            match providers::discover(&self.http, provider, &base_url, key.as_deref()).await {
                 Ok(models) => found.extend(models),
                 // Ollama not running is normal; don't report it.
                 Err(_) if provider == Provider::Ollama => {}
@@ -195,7 +439,8 @@ impl ModelRouter {
         skip: &HashSet<String>,
         now: i64,
     ) -> Result<ModelCandidate, String> {
-        let chain = self.chain.read().expect("chain lock");
+        let chain = self.chain();
+        let prefs = self.prefs();
         if chain.is_empty() {
             return Err(
                 "No models configured. Add an API key in Settings, then refresh models.".into(),
@@ -205,9 +450,21 @@ impl ModelRouter {
         let auth_failed = self.auth_failed.lock().expect("auth lock");
         let mut soonest: Option<i64> = None;
         let mut too_small = 0;
+        let mut turned_off = 0;
 
         for c in chain.iter() {
             let key = c.key();
+            // A paid model never runs unless allowed, even from a stale list;
+            // a removed custom provider's models never run either.
+            if (c.provider.is_paid() && !self.allow_paid())
+                || (c.provider.is_custom() && self.base_url(c.provider).is_none())
+            {
+                continue;
+            }
+            if prefs.disabled.contains(&key) || prefs.disabled_providers.contains(&c.provider) {
+                turned_off += 1;
+                continue;
+            }
             if skip.contains(&key)
                 || auth_failed.contains(&c.provider)
                 || !self.keys.has_key(c.provider)
@@ -239,6 +496,9 @@ impl ModelRouter {
             None if too_small > 0 => format!(
                 "This conversation (~{needed_tokens} tokens) is too large for every available model. Start a new chat."
             ),
+            None if turned_off == chain.len() => {
+                "Every model is turned off. Turn one on in the model panel.".into()
+            }
             None => "No usable model: check your API keys in Settings.".into(),
         })
     }
@@ -275,6 +535,7 @@ impl ModelRouter {
             });
 
             let api_key = self.keys.get(candidate.provider);
+            let base_url = self.base_url(candidate.provider).unwrap_or_default();
             // Models without native tool support get the tools as text.
             let text_tools = tools.filter(|_| !candidate.supports_tools);
             let text_messages = text_tools.map(|t| text_tools::to_text_messages(messages, t));
@@ -293,6 +554,7 @@ impl ModelRouter {
                 client::stream_chat(
                     &self.http,
                     &candidate,
+                    &base_url,
                     api_key.as_deref(),
                     text_messages.as_deref().unwrap_or(messages),
                     if text_tools.is_some() { None } else { tools },
@@ -438,6 +700,7 @@ impl ModelRouter {
             .await
             .unwrap_or_default();
         let chain = self.chain();
+        let prefs = self.prefs();
         let limits = self.limits.lock().expect("limits lock").clone();
         let auth_failed = self.auth_failed.lock().expect("auth lock").clone();
         let active = self.active.lock().expect("active lock").clone();
@@ -448,7 +711,11 @@ impl ModelRouter {
                 let key = c.key();
                 let limit = limits.get(&key).cloned().unwrap_or_default();
                 let cooling = limit.cooldown_until.filter(|&u| u > now);
-                let state = if !self.keys.has_key(c.provider) {
+                let provider_disabled = prefs.disabled_providers.contains(&c.provider);
+                let disabled = prefs.disabled.contains(&key);
+                let state = if disabled || provider_disabled {
+                    "disabled"
+                } else if !self.keys.has_key(c.provider) {
                     "no_key"
                 } else if auth_failed.contains(&c.provider) {
                     "auth_failed"
@@ -465,6 +732,9 @@ impl ModelRouter {
                     context_window: c.context_window,
                     supports_tools: c.supports_tools,
                     state,
+                    disabled,
+                    pinned: prefs.pinned.as_deref() == Some(key.as_str()),
+                    provider_disabled,
                     cooldown_until: cooling,
                     reason: if state == "ready" { None } else { limit.reason },
                     requests_today: u.requests,
@@ -607,6 +877,157 @@ mod tests {
         assert_eq!(r.pick(9000, &HashSet::new(), 0).unwrap().model, "b");
         // ...but a small one may use it again.
         assert_eq!(r.pick(2000, &HashSet::new(), 0).unwrap().model, "a");
+    }
+
+    #[test]
+    fn prefs_pin_then_order_then_default() {
+        let chain = vec![local("a", 1), local("b", 1), local("c", 1), local("d", 1)];
+        let prefs = ModelPrefs {
+            order: vec!["ollama/c".into(), "ollama/gone".into(), "ollama/b".into()],
+            pinned: Some("ollama/d".into()),
+            ..ModelPrefs::default()
+        };
+        let order: Vec<String> = apply_prefs(&chain, &prefs)
+            .into_iter()
+            .map(|c| c.model)
+            .collect();
+        assert_eq!(order, ["d", "c", "b", "a"]);
+        assert_eq!(apply_prefs(&chain, &ModelPrefs::default()), chain);
+    }
+
+    #[test]
+    fn pinning_turns_a_model_back_on() {
+        let p = ModelPrefs {
+            order: vec!["x".into(), "x".into()],
+            disabled: vec!["x".into(), "y".into()],
+            pinned: Some("x".into()),
+            ..ModelPrefs::default()
+        }
+        .normalized();
+        assert_eq!(p.order, ["x"]);
+        assert_eq!(p.disabled, ["y"]);
+    }
+
+    #[tokio::test]
+    async fn pick_follows_prefs_and_survives_restart() {
+        let r = router_with(vec![
+            local("a", 32_000),
+            local("b", 32_000),
+            local("c", 32_000),
+        ])
+        .await;
+        r.set_prefs(ModelPrefs {
+            order: vec!["ollama/c".into()],
+            disabled: vec!["ollama/a".into()],
+            ..ModelPrefs::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(r.pick(1000, &HashSet::new(), 0).unwrap().model, "c");
+        let skip: HashSet<String> = ["ollama/c".to_string()].into();
+        assert_eq!(
+            r.pick(1000, &skip, 0).unwrap().model,
+            "b",
+            "a is turned off"
+        );
+
+        let reloaded = ModelRouter::load(r.pool.clone()).await.unwrap();
+        assert_eq!(reloaded.prefs().disabled, ["ollama/a"]);
+
+        r.set_prefs(ModelPrefs {
+            disabled: vec!["ollama/a".into(), "ollama/b".into(), "ollama/c".into()],
+            ..ModelPrefs::default()
+        })
+        .await
+        .unwrap();
+        let err = r.pick(1000, &HashSet::new(), 0).unwrap_err();
+        assert!(err.contains("Every model is turned off"), "{err}");
+    }
+
+    #[test]
+    fn provider_order_groups_models_and_keeps_pin_first() {
+        let m = |provider, model: &str| ModelCandidate {
+            provider,
+            model: model.into(),
+            context_window: 32_000,
+            supports_tools: true,
+        };
+        let chain = vec![
+            m(Provider::Groq, "g1"),
+            m(Provider::Groq, "g2"),
+            m(Provider::OpenRouter, "r1"),
+            m(Provider::Ollama, "o1"),
+        ];
+        let prefs = ModelPrefs {
+            provider_order: vec![Provider::OpenRouter],
+            order: vec!["groq/g2".into()],
+            pinned: Some("ollama/o1".into()),
+            ..ModelPrefs::default()
+        };
+        let order: Vec<String> = apply_prefs(&chain, &prefs)
+            .into_iter()
+            .map(|c| c.model)
+            .collect();
+        assert_eq!(order, ["o1", "r1", "g2", "g1",]);
+    }
+
+    #[tokio::test]
+    async fn disabled_provider_is_never_picked() {
+        let r = router_with(vec![local("a", 32_000)]).await;
+        r.set_prefs(ModelPrefs {
+            disabled_providers: vec![Provider::Ollama],
+            ..ModelPrefs::default()
+        })
+        .await
+        .unwrap();
+        let err = r.pick(1000, &HashSet::new(), 0).unwrap_err();
+        assert!(err.contains("Every model is turned off"), "{err}");
+        let status = r.status().await;
+        assert!(status[0].provider_disabled);
+        assert_eq!(status[0].state, "disabled");
+    }
+
+    #[tokio::test]
+    async fn paid_models_never_run_unless_allowed() {
+        let paid = ModelCandidate {
+            provider: Provider::OpenAI,
+            model: "gpt-next".into(),
+            context_window: 128_000,
+            supports_tools: true,
+        };
+        // A stale list holds a paid model ahead of a free one.
+        let r = router_with(vec![paid, local("free", 32_000)]).await;
+        assert!(!r.allow_paid());
+        assert_eq!(r.pick(1000, &HashSet::new(), 0).unwrap().model, "free");
+    }
+
+    #[test]
+    fn validates_custom_provider_details() {
+        assert_eq!(
+            validate_custom(" Cerebras ", "https://api.example.ai/v1/ ").unwrap(),
+            (
+                "Cerebras".to_string(),
+                "https://api.example.ai/v1".to_string()
+            )
+        );
+        assert!(validate_custom("Local", "http://localhost:1234/v1").is_ok());
+        assert!(validate_custom("", "https://x.ai/v1").is_err());
+        assert!(validate_custom("X", "api.example.ai/v1").is_err());
+        assert!(validate_custom("X", "https://").is_err());
+    }
+
+    #[tokio::test]
+    async fn removed_custom_provider_models_never_run() {
+        let custom = ModelCandidate {
+            provider: Provider::Custom1,
+            model: "c".into(),
+            context_window: 32_000,
+            supports_tools: true,
+        };
+        // A saved chain still lists a custom model, but its provider is gone.
+        let r = router_with(vec![custom, local("free", 32_000)]).await;
+        assert_eq!(r.base_url(Provider::Custom1), None);
+        assert_eq!(r.pick(1000, &HashSet::new(), 0).unwrap().model, "free");
     }
 
     async fn router_with(chain: Vec<ModelCandidate>) -> ModelRouter {

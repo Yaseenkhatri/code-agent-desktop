@@ -140,15 +140,19 @@ cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 
 **Building the chain** (`refresh_models`, runs when a key is saved or Refresh is clicked):
 - Groq: every chat model from `GET /models` (speech, embedding and guard models are filtered out).
-- OpenRouter: models that are free: **every** listed price is zero (tokens, per-request, image and other fees), or, with no price list, the id ends in `:free`. Those with native tool support come first, largest context first; then up to 5 without it (16k context or more), which run in **text mode**.
+- OpenRouter: models that are free: **every** listed price is zero (tokens, per-request, image and other fees), or, with no price list, the id ends in `:free`. Those with native tool support come first, largest context first; then those without it (16k context or more), which run in **text mode**.
 - Ollama: local models from `http://localhost:11434/api/tags`, if Ollama is running. Tool support is checked per model with `/api/show` (`capabilities`); models without it, or on older Ollama versions, run in text mode.
-- OpenAI is paid and is never added automatically.
-- Order: Groq → OpenRouter → Ollama, at most 8 models from each provider, so one provider can't push the others (the fallback) out of the chain. Model names are never hardcoded; they change too often.
+- Custom providers (**Settings → Custom providers**, up to 3 slots `custom1`–`custom3`): any OpenAI-compatible service. Name and address are in the `custom_providers` setting, the optional key in the keychain. Saving fetches `<address>/models` first and refuses to save if that fails. Context size is read from `context_length`, `context_window`, `max_context_length` or `max_model_len` (default 32k); tools are assumed unless `supported_parameters` says otherwise. They go after Ollama by default.
+- OpenAI is paid: its chat models are listed only when **Settings → Allow paid models** is on (`allow_paid_models` setting, off by default), and go after every free model. With it off, `pick` never uses a paid model, even from an old saved list.
+- Order: Groq → OpenRouter → Ollama by default. **Every** free model is listed (safety limit 100 per provider); the model panel groups them by provider. The list is rebuilt in the background at every app start. Model names are never hardcoded; they change too often.
 
-**Picking a model** for each request: the first model in the chain that
-1. has a key (or is Ollama),
-2. is not cooling down,
-3. has a context window big enough for the estimated request size (characters ÷ 4, plus 2048 for the reply).
+**Your choices** (model panel: a checkbox and ↑ ↓ per provider; open a provider for ↑ ↓, Pin and Turn off per model; **Reset** undoes them all. `ModelPrefs`, saved in the `model_prefs` setting): a **pinned** model is tried first, then providers in **your provider order**, and inside each provider its models in **your order**, then the rest in default order (newly discovered models land there). Models and providers you turn **off** are never picked.
+
+**Picking a model** for each request: the first model in that order that
+1. is not turned off,
+2. has a key (or is Ollama),
+3. is not cooling down,
+4. has a context window big enough for the estimated request size (characters ÷ 4, plus 2048 for the reply).
 
 **Text mode** (`llm/text_tools.rs`): a model without native tool support gets the tools as instructions in the system prompt and writes `<tool_call>` blocks, which the router parses back into tool calls. Tool-call text is hidden from the chat while streaming, and unreadable calls are sent back to the model to retry. The model panel labels these models "text mode".
 
@@ -231,7 +235,6 @@ Add `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` statements to `S
 **v0.2 so far:** text-mode tool calls for models without native tools, JSON repair, Ollama tool detection, back-off cooldowns, learned size limits, multi-file reads, chat history (☰ History sidebar: reopen, delete, all folders; the full conversation is saved in `session_state`).
 
 **Next (v0.2 candidates):**
-- Reorder or disable models in the chain from the UI
 - Show token and rate-limit warnings before a request is sent
 - Code signing for Windows and macOS installers
 

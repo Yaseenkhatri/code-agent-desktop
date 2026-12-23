@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { CustomProviders } from "./CustomProviders";
 import { api, PROVIDER_KEY_URLS, PROVIDER_LABELS, type ProviderId, type Settings } from "../lib/api";
 
 interface Props {
@@ -29,7 +30,10 @@ export function SettingsModal({ settings, onClose, onChanged }: Props) {
       setDraft("");
       const label = PROVIDER_LABELS[r.provider];
       const what = r.replaced ? `Replaced your ${label} key.` : `Added a ${label} key.`;
-      const paid = r.provider === "openai" ? " OpenAI is paid, so it is not used automatically." : "";
+      const paid =
+        r.provider === "openai" && !settings.allow_paid_models
+          ? " OpenAI is paid: it is used only if you allow paid models below."
+          : "";
       setMessage({ text: what + paid + describe(r.refresh.chain.length, r.refresh.errors), error: r.refresh.errors.length > 0 });
       onChanged();
       // Close once the confirmation has been read; errors stay open.
@@ -55,6 +59,28 @@ export function SettingsModal({ settings, onClose, onChanged }: Props) {
     }
   };
 
+  const togglePaid = async (enabled: boolean) => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const r = await api.setAllowPaidModels(enabled);
+      const paidCount = r.chain.filter((m) => m.provider === "openai").length;
+      setMessage({
+        text: enabled
+          ? paidCount
+            ? `Paid models allowed: ${paidCount} OpenAI models added after the free ones.`
+            : "Paid models allowed. Add an OpenAI key to use them."
+          : "Paid models turned off. Only free models will be used.",
+        error: r.errors.length > 0,
+      });
+      onChanged();
+    } catch (e) {
+      setMessage({ text: String(e), error: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const toggleAutoApprove = async (enabled: boolean) => {
     await api.setAutoApproveEdits(enabled);
     onChanged();
@@ -63,7 +89,7 @@ export function SettingsModal({ settings, onClose, onChanged }: Props) {
   return (
     <div className="fixed inset-0 z-10 flex items-center justify-center bg-black/60" onClick={onClose}>
       <div
-        className="w-[520px] max-w-[95vw] rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl"
+        className="max-h-[90vh] w-[520px] max-w-[95vw] overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
@@ -111,7 +137,9 @@ export function SettingsModal({ settings, onClose, onChanged }: Props) {
                   {p.free ? (
                     <span className="ml-2 text-emerald-400">free tier</span>
                   ) : (
-                    <span className="ml-2 text-amber-400">paid, not used automatically</span>
+                    <span className="ml-2 text-amber-400">
+                      paid · {settings.allow_paid_models ? "allowed" : "not used"}
+                    </span>
                   )}
                 </span>
                 <button
@@ -146,6 +174,24 @@ export function SettingsModal({ settings, onClose, onChanged }: Props) {
             {message.text}
           </div>
         )}
+
+        <CustomProviders onChanged={onChanged} />
+
+        <h3 className="mb-2 mt-5 text-sm font-medium text-zinc-300">Paid models</h3>
+        <label className="flex cursor-pointer items-start gap-2 text-xs text-zinc-400">
+          <input
+            type="checkbox"
+            checked={settings.allow_paid_models}
+            disabled={busy}
+            onChange={(e) => togglePaid(e.target.checked)}
+            className="mt-0.5"
+          />
+          <span>
+            Allow paid models (OpenAI). <span className="text-amber-400">Requests cost money on your OpenAI account.</span>{" "}
+            They are tried only after every free model, unless you move OpenAI up in the model panel. Set a spending
+            limit on your OpenAI account to be safe.
+          </span>
+        </label>
 
         <h3 className="mb-2 mt-5 text-sm font-medium text-zinc-300">Approvals</h3>
         <label className="flex cursor-pointer items-start gap-2 text-xs text-zinc-400">

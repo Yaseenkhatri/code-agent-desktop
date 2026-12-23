@@ -6,7 +6,7 @@ import { HistoryPanel } from "./components/HistoryPanel";
 import { ModelPanel } from "./components/ModelPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { useAgent } from "./hooks/useAgent";
-import { api, type ModelStatus, type Settings } from "./lib/api";
+import { api, type ModelPrefs, type ModelStatus, type ProviderId, type Settings } from "./lib/api";
 
 const WORKSPACE_KEY = "workspace";
 const SHOW_HISTORY_KEY = "history.visible";
@@ -20,7 +20,14 @@ function App() {
   const [showHistory, setShowHistory] = useState(() => localStorage.getItem(SHOW_HISTORY_KEY) !== "0");
   const agent = useAgent(workspace);
 
-  const loadSettings = useCallback(() => api.getSettings().then(setSettings).catch(console.error), []);
+  const [customNames, setCustomNames] = useState<Partial<Record<ProviderId, string>>>({});
+  const loadSettings = useCallback(() => {
+    api.getSettings().then(setSettings).catch(console.error);
+    api
+      .listCustomProviders()
+      .then((list) => setCustomNames(Object.fromEntries(list.map((p) => [p.id, p.name]))))
+      .catch(console.error);
+  }, []);
   const loadModels = useCallback(() => api.getModelStatus().then(setModels).catch(console.error), []);
 
   useEffect(() => {
@@ -55,6 +62,14 @@ function App() {
     if (dir && dir !== workspace) {
       localStorage.setItem(WORKSPACE_KEY, dir);
       setWorkspace(dir);
+    }
+  };
+
+  const savePrefs = async (prefs: ModelPrefs) => {
+    try {
+      setModels(await api.setModelPrefs(prefs));
+    } catch (e) {
+      console.error(e);
     }
   };
 
@@ -146,7 +161,13 @@ function App() {
           onCancel={agent.cancel}
           onResolve={agent.resolveApproval}
         />
-        <ModelPanel models={models} refreshing={refreshing} onRefresh={refresh} />
+        <ModelPanel
+          models={models}
+          refreshing={refreshing}
+          onRefresh={refresh}
+          onPrefs={savePrefs}
+          labels={customNames}
+        />
       </div>
 
       {showSettings && settings && (

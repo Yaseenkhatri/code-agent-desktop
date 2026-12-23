@@ -145,7 +145,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 - OpenAI is paid and is never added automatically.
 - Order: Groq → OpenRouter → Ollama, at most 8 models from each provider, so one provider can't push the others (the fallback) out of the chain. Model names are never hardcoded; they change too often.
 
-**Your choices** (`ModelPrefs`, saved in the `model_prefs` setting): a **pinned** model is tried first, then models in **your order**, then the rest in default order (newly discovered models land there). Models you turn **off** are never picked.
+**Your choices** (hover a model in the panel: ↑ ↓, Pin, Turn off; **Reset order** undoes them all. `ModelPrefs`, saved in the `model_prefs` setting): a **pinned** model is tried first, then models in **your order**, then the rest in default order (newly discovered models land there). Models you turn **off** are never picked.
 
 **Picking a model** for each request: the first model in that order that
 1. is not turned off,
@@ -234,7 +234,6 @@ Add `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` statements to `S
 **v0.2 so far:** text-mode tool calls for models without native tools, JSON repair, Ollama tool detection, back-off cooldowns, learned size limits, multi-file reads, chat history (☰ History sidebar: reopen, delete, all folders; the full conversation is saved in `session_state`).
 
 **Next (v0.2 candidates):**
-- Reorder or disable models in the chain from the UI
 - Show token and rate-limit warnings before a request is sent
 - Code signing for Windows and macOS installers
 

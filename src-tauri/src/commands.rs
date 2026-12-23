@@ -7,7 +7,7 @@ use tauri::State;
 
 use crate::agent::AgentState;
 use crate::llm::providers::{self, Provider};
-use crate::llm::router::{ModelRouter, ModelStatus, RefreshResult};
+use crate::llm::router::{ModelPrefs, ModelRouter, ModelStatus, RefreshResult};
 
 #[derive(Serialize)]
 pub struct ProviderInfo {
@@ -84,5 +84,21 @@ pub async fn refresh_models(router: State<'_, ModelRouter>) -> Result<RefreshRes
 
 #[tauri::command]
 pub async fn get_model_status(router: State<'_, ModelRouter>) -> Result<Vec<ModelStatus>, String> {
+    Ok(router.status().await)
+}
+
+#[tauri::command]
+pub fn get_model_prefs(router: State<'_, ModelRouter>) -> ModelPrefs {
+    router.prefs()
+}
+
+/// Saves the user's model order, off and pinned choices; returns the
+/// updated status list in the new order.
+#[tauri::command]
+pub async fn set_model_prefs(
+    prefs: ModelPrefs,
+    router: State<'_, ModelRouter>,
+) -> Result<Vec<ModelStatus>, String> {
+    router.set_prefs(prefs).await?;
     Ok(router.status().await)
 }

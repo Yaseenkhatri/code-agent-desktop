@@ -75,6 +75,53 @@ fn backoff_until(provider_until: i64, strikes: u32, now: i64) -> i64 {
     provider_until.max(now + floor)
 }
 
+/// The user's choices about the model chain, saved in the `model_prefs`
+/// setting. Keys are `provider/model`. Models the user hasn't placed keep
+/// their default order after the placed ones, so newly discovered models
+/// still show up.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ModelPrefs {
+    /// Preferred order, first is tried first.
+    pub order: Vec<String>,
+    /// Models never picked.
+    pub disabled: Vec<String>,
+    /// Always tried before every other model.
+    pub pinned: Option<String>,
+}
+
+impl ModelPrefs {
+    /// A pinned model is never also off, and lists hold no duplicates.
+    fn normalized(mut self) -> Self {
+        let mut seen = HashSet::new();
+        self.order.retain(|k| seen.insert(k.clone()));
+        let mut seen = HashSet::new();
+        self.disabled.retain(|k| seen.insert(k.clone()));
+        if let Some(p) = &self.pinned {
+            self.disabled.retain(|k| k != p);
+        }
+        self
+    }
+}
+
+/// The chain in the order the user chose: the pinned model, then the
+/// models they placed, then the rest in default order (stable sort).
+pub fn apply_prefs(chain: &[ModelCandidate], prefs: &ModelPrefs) -> Vec<ModelCandidate> {
+    let mut ordered = chain.to_vec();
+    ordered.sort_by_key(|c| {
+        let key = c.key();
+        (
+            prefs.pinned.as_deref() != Some(key.as_str()),
+            prefs
+                .order
+                .iter()
+                .position(|k| *k == key)
+                .unwrap_or(usize::MAX),
+        )
+    });
+    ordered
+}
+
 /// Per-model status for the usage panel.
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelStatus {
@@ -84,8 +131,12 @@ pub struct ModelStatus {
     pub context_window: u64,
     /// False for models that run tools in text mode.
     pub supports_tools: bool,
-    /// "ready" | "cooling" | "no_key" | "auth_failed"
+    /// "ready" | "cooling" | "no_key" | "auth_failed" | "disabled"
     pub state: &'static str,
+    /// Turned off by the user: never picked.
+    pub disabled: bool,
+    /// Pinned by the user: always tried first.
+    pub pinned: bool,
     pub cooldown_until: Option<i64>,
     pub reason: Option<String>,
     pub active: bool,
@@ -107,7 +158,9 @@ pub struct ModelRouter {
     http: reqwest::Client,
     pool: SqlitePool,
     pub keys: KeyStore,
+    /// Default order from discovery; `chain()` applies the user's prefs.
     chain: RwLock<Vec<ModelCandidate>>,
+    prefs: RwLock<ModelPrefs>,
     limits: Mutex<HashMap<String, LimitState>>,
     auth_failed: Mutex<HashSet<Provider>>,
     active: Mutex<Option<String>>,
@@ -120,6 +173,10 @@ fn today(now: i64) -> i64 {
 impl ModelRouter {
     pub async fn load(pool: SqlitePool) -> Result<Self, sqlx::Error> {
         let chain: Vec<ModelCandidate> = db::get_setting(&pool, "model_chain")
+            .await?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        let prefs: ModelPrefs = db::get_setting(&pool, "model_prefs")
             .await?
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
@@ -141,6 +198,7 @@ impl ModelRouter {
             pool,
             keys: KeyStore::default(),
             chain: RwLock::new(chain),
+            prefs: RwLock::new(prefs),
             limits: Mutex::new(limits),
             auth_failed: Mutex::new(HashSet::new()),
             active: Mutex::new(None),
@@ -151,8 +209,26 @@ impl ModelRouter {
         &self.http
     }
 
+    /// The chain in the order the user chose (disabled models included).
     pub fn chain(&self) -> Vec<ModelCandidate> {
-        self.chain.read().expect("chain lock").clone()
+        let base = self.chain.read().expect("chain lock");
+        apply_prefs(&base, &self.prefs.read().expect("prefs lock"))
+    }
+
+    pub fn prefs(&self) -> ModelPrefs {
+        self.prefs.read().expect("prefs lock").clone()
+    }
+
+    /// Saves the user's order, off and pinned choices; they apply to the
+    /// next request.
+    pub async fn set_prefs(&self, prefs: ModelPrefs) -> Result<(), String> {
+        let prefs = prefs.normalized();
+        let json = serde_json::to_string(&prefs).map_err(|e| e.to_string())?;
+        db::set_setting(&self.pool, "model_prefs", &json)
+            .await
+            .map_err(|e| e.to_string())?;
+        *self.prefs.write().expect("prefs lock") = prefs;
+        Ok(())
     }
 
     /// Call after the user changes a key so a failed provider gets retried.
@@ -195,7 +271,8 @@ impl ModelRouter {
         skip: &HashSet<String>,
         now: i64,
     ) -> Result<ModelCandidate, String> {
-        let chain = self.chain.read().expect("chain lock");
+        let chain = self.chain();
+        let disabled = self.prefs().disabled;
         if chain.is_empty() {
             return Err(
                 "No models configured. Add an API key in Settings, then refresh models.".into(),
@@ -205,9 +282,14 @@ impl ModelRouter {
         let auth_failed = self.auth_failed.lock().expect("auth lock");
         let mut soonest: Option<i64> = None;
         let mut too_small = 0;
+        let mut turned_off = 0;
 
         for c in chain.iter() {
             let key = c.key();
+            if disabled.contains(&key) {
+                turned_off += 1;
+                continue;
+            }
             if skip.contains(&key)
                 || auth_failed.contains(&c.provider)
                 || !self.keys.has_key(c.provider)
@@ -239,6 +321,9 @@ impl ModelRouter {
             None if too_small > 0 => format!(
                 "This conversation (~{needed_tokens} tokens) is too large for every available model. Start a new chat."
             ),
+            None if turned_off == chain.len() => {
+                "Every model is turned off. Turn one on in the model panel.".into()
+            }
             None => "No usable model: check your API keys in Settings.".into(),
         })
     }
@@ -438,6 +523,7 @@ impl ModelRouter {
             .await
             .unwrap_or_default();
         let chain = self.chain();
+        let prefs = self.prefs();
         let limits = self.limits.lock().expect("limits lock").clone();
         let auth_failed = self.auth_failed.lock().expect("auth lock").clone();
         let active = self.active.lock().expect("active lock").clone();
@@ -448,7 +534,10 @@ impl ModelRouter {
                 let key = c.key();
                 let limit = limits.get(&key).cloned().unwrap_or_default();
                 let cooling = limit.cooldown_until.filter(|&u| u > now);
-                let state = if !self.keys.has_key(c.provider) {
+                let disabled = prefs.disabled.contains(&key);
+                let state = if disabled {
+                    "disabled"
+                } else if !self.keys.has_key(c.provider) {
                     "no_key"
                 } else if auth_failed.contains(&c.provider) {
                     "auth_failed"
@@ -465,6 +554,8 @@ impl ModelRouter {
                     context_window: c.context_window,
                     supports_tools: c.supports_tools,
                     state,
+                    disabled,
+                    pinned: prefs.pinned.as_deref() == Some(key.as_str()),
                     cooldown_until: cooling,
                     reason: if state == "ready" { None } else { limit.reason },
                     requests_today: u.requests,
@@ -607,6 +698,70 @@ mod tests {
         assert_eq!(r.pick(9000, &HashSet::new(), 0).unwrap().model, "b");
         // ...but a small one may use it again.
         assert_eq!(r.pick(2000, &HashSet::new(), 0).unwrap().model, "a");
+    }
+
+    #[test]
+    fn prefs_pin_then_order_then_default() {
+        let chain = vec![local("a", 1), local("b", 1), local("c", 1), local("d", 1)];
+        let prefs = ModelPrefs {
+            order: vec!["ollama/c".into(), "ollama/gone".into(), "ollama/b".into()],
+            disabled: vec![],
+            pinned: Some("ollama/d".into()),
+        };
+        let order: Vec<String> = apply_prefs(&chain, &prefs)
+            .into_iter()
+            .map(|c| c.model)
+            .collect();
+        assert_eq!(order, ["d", "c", "b", "a"]);
+        assert_eq!(apply_prefs(&chain, &ModelPrefs::default()), chain);
+    }
+
+    #[test]
+    fn pinning_turns_a_model_back_on() {
+        let p = ModelPrefs {
+            order: vec!["x".into(), "x".into()],
+            disabled: vec!["x".into(), "y".into()],
+            pinned: Some("x".into()),
+        }
+        .normalized();
+        assert_eq!(p.order, ["x"]);
+        assert_eq!(p.disabled, ["y"]);
+    }
+
+    #[tokio::test]
+    async fn pick_follows_prefs_and_survives_restart() {
+        let r = router_with(vec![
+            local("a", 32_000),
+            local("b", 32_000),
+            local("c", 32_000),
+        ])
+        .await;
+        r.set_prefs(ModelPrefs {
+            order: vec!["ollama/c".into()],
+            disabled: vec!["ollama/a".into()],
+            pinned: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(r.pick(1000, &HashSet::new(), 0).unwrap().model, "c");
+        let skip: HashSet<String> = ["ollama/c".to_string()].into();
+        assert_eq!(
+            r.pick(1000, &skip, 0).unwrap().model,
+            "b",
+            "a is turned off"
+        );
+
+        let reloaded = ModelRouter::load(r.pool.clone()).await.unwrap();
+        assert_eq!(reloaded.prefs().disabled, ["ollama/a"]);
+
+        r.set_prefs(ModelPrefs {
+            disabled: vec!["ollama/a".into(), "ollama/b".into(), "ollama/c".into()],
+            ..ModelPrefs::default()
+        })
+        .await
+        .unwrap();
+        let err = r.pick(1000, &HashSet::new(), 0).unwrap_err();
+        assert!(err.contains("Every model is turned off"), "{err}");
     }
 
     async fn router_with(chain: Vec<ModelCandidate>) -> ModelRouter {

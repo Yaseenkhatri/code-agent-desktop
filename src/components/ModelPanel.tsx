@@ -12,6 +12,7 @@ const STATE_STYLE: Record<ModelStatus["state"], { dot: string; label: string }> 
   cooling: { dot: "bg-amber-500", label: "Limit hit" },
   no_key: { dot: "bg-zinc-600", label: "No key" },
   auth_failed: { dot: "bg-red-500", label: "Key rejected" },
+  disabled: { dot: "bg-zinc-700", label: "Off" },
 };
 
 function formatTokens(n: number): string {

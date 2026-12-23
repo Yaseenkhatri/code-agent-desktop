@@ -2,12 +2,14 @@ import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { ChatView } from "./components/ChatView";
+import { HistoryPanel } from "./components/HistoryPanel";
 import { ModelPanel } from "./components/ModelPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { useAgent } from "./hooks/useAgent";
 import { api, type ModelStatus, type Settings } from "./lib/api";
 
 const WORKSPACE_KEY = "workspace";
+const SHOW_HISTORY_KEY = "history.visible";
 
 function App() {
   const [workspace, setWorkspace] = useState<string | null>(() => localStorage.getItem(WORKSPACE_KEY));
@@ -15,6 +17,7 @@ function App() {
   const [models, setModels] = useState<ModelStatus[]>([]);
   const [showSettings, setShowSettings] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [showHistory, setShowHistory] = useState(() => localStorage.getItem(SHOW_HISTORY_KEY) !== "0");
   const agent = useAgent(workspace);
 
   const loadSettings = useCallback(() => api.getSettings().then(setSettings).catch(console.error), []);
@@ -41,6 +44,20 @@ function App() {
     }
   };
 
+  const toggleHistory = () => {
+    localStorage.setItem(SHOW_HISTORY_KEY, showHistory ? "0" : "1");
+    setShowHistory(!showHistory);
+  };
+
+  /** Reopens a past chat; its project folder becomes the open folder. */
+  const openChat = async (id: string) => {
+    const dir = await agent.openChat(id);
+    if (dir && dir !== workspace) {
+      localStorage.setItem(WORKSPACE_KEY, dir);
+      setWorkspace(dir);
+    }
+  };
+
   const refresh = async () => {
     setRefreshing(true);
     try {
@@ -63,6 +80,13 @@ function App() {
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-zinc-900 text-zinc-100">
       <header className="flex items-center gap-3 border-b border-zinc-800 px-4 py-2">
+        <button
+          onClick={toggleHistory}
+          className={`rounded px-2 py-1 text-xs hover:bg-zinc-800 ${showHistory ? "text-zinc-100" : "text-zinc-400"}`}
+          title={showHistory ? "Hide past chats" : "Show past chats"}
+        >
+          ☰ History
+        </button>
         <span className="text-sm font-semibold">Code Agent</span>
         <button
           onClick={pickWorkspace}
@@ -102,6 +126,16 @@ function App() {
       </header>
 
       <div className="flex min-h-0 flex-1">
+        {showHistory && (
+          <HistoryPanel
+            workspace={workspace}
+            activeId={agent.sessionId}
+            version={agent.historyVersion}
+            busy={agent.busy}
+            onOpen={openChat}
+            onDelete={agent.deleteChat}
+          />
+        )}
         <ChatView
           items={agent.items}
           busy={agent.busy}

@@ -228,9 +228,10 @@ Add `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` statements to `S
 
 **v0.1 (done):** free-model router with usage tracking and automatic switching, search/replace edits, approval cards, shadow-git Undo, file search/read/list, approved shell commands, keychain storage, chat saved to SQLite.
 
+**v0.2 so far:** text-mode tool calls for models without native tools, JSON repair, Ollama tool detection, back-off cooldowns, learned size limits, multi-file reads, chat history (☰ History sidebar: reopen, delete, all folders; the full conversation is saved in `session_state`).
+
 **Next (v0.2 candidates):**
 - Reorder or disable models in the chain from the UI
-- Reopen past chats: backend done (`list_sessions`, `open_session`, `delete_session`; full conversation saved in `session_state`); sidebar next
 - Show token and rate-limit warnings before a request is sent
 - Code signing for Windows and macOS installers
 

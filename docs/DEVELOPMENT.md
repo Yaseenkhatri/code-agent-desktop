@@ -26,7 +26,7 @@ Free models are weaker, have small context windows and strict rate limits. Most 
 |---|---|
 | Hit rate limits often | Router switches to the next free model automatically, tracks usage, remembers cooldowns |
 | Get diff line numbers wrong | Model sends search/replace blocks; the app builds the diff |
-| Produce broken tool-call JSON | JSON repair before parsing; errors go back to the model so it can retry |
+| Produce broken tool-call JSON | `llm/json_repair.rs` fixes single quotes, unquoted keys, `True`/`None`, raw line breaks and stray quotes in strings, trailing commas, and cut-off JSON; what it can't fix goes back to the model to retry |
 | Small context / per-minute token caps | Old tool output is trimmed; oversized requests route to bigger models |
 | Make mistakes | Every change is approved by the user and checkpointed; one-click Undo |
 
@@ -140,26 +140,29 @@ cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 
 **Building the chain** (`refresh_models`, runs when a key is saved or Refresh is clicked):
 - Groq: every chat model from `GET /models` (speech, embedding and guard models are filtered out).
-- OpenRouter: models that are free (`:free` or zero price) **and** support tools, largest context first.
-- Ollama: local models from `http://localhost:11434/api/tags`, if Ollama is running.
+- OpenRouter: models that are free: **every** listed price is zero (tokens, per-request, image and other fees), or, with no price list, the id ends in `:free`. Those with native tool support come first, largest context first; then up to 5 without it (16k context or more), which run in **text mode**.
+- Ollama: local models from `http://localhost:11434/api/tags`, if Ollama is running. Tool support is checked per model with `/api/show` (`capabilities`); models without it, or on older Ollama versions, run in text mode.
 - OpenAI is paid and is never added automatically.
-- Order: Groq → OpenRouter → Ollama, max 15 models. Model names are never hardcoded; they change too often.
+- Order: Groq → OpenRouter → Ollama, at most 8 models from each provider, so one provider can't push the others (the fallback) out of the chain. Model names are never hardcoded; they change too often.
 
 **Picking a model** for each request: the first model in the chain that
 1. has a key (or is Ollama),
 2. is not cooling down,
-3. has a context window big enough for the estimated request size (characters ÷ 4, plus 2048 for the reply),
-4. supports tools.
+3. has a context window big enough for the estimated request size (characters ÷ 4, plus 2048 for the reply).
+
+**Text mode** (`llm/text_tools.rs`): a model without native tool support gets the tools as instructions in the system prompt and writes `<tool_call>` blocks, which the router parses back into tool calls. Tool-call text is hidden from the chat while streaming, and unreadable calls are sent back to the model to retry. The model panel labels these models "text mode".
 
 **When a request fails** (`llm/ratelimit.rs` classifies it):
 | Failure | Example | What happens |
 |---|---|---|
 | Rate limited | HTTP 429, or headers show 0 requests left | Cool down until the reset time the provider reports (default 60 s), try the next model |
 | Out of credits | HTTP 402 | Cool down 1 hour |
-| Too large | Context-length error, Groq TPM 413 | Skip this model **for this request only** |
+| Too large | Context-length error, Groq TPM 413 | Skip this model for this request. If the error states a limit (Groq: "Limit 8000, Requested 9234"), remember it and skip the model for every later request that is still that big. Output-token limits are not remembered: replies are capped at 4096 tokens (`max_tokens`) instead. |
 | Bad key | HTTP 401/403 | Skip the whole provider until the key changes |
 | Model gone | HTTP 404 | Cool down 24 hours |
 | Server/network | 5xx, timeout, idle stream (90 s) | Cool down 30 s |
+
+**Repeat failures back off:** a model that fails again before it succeeds waits at least 5 minutes, then 15, then 30 (rate limits and server errors only). A longer reset reported by the provider always wins, and one success resets the count. Free OpenRouter models often return a bare 429 ("Provider returned error") with no reset time; without this they would be retried every minute.
 | Our bug | Other 4xx | Stop and show the error; switching won't help |
 
 If a model fails after streaming some text, the UI receives `agent:discard` and the next model starts the answer fresh.
@@ -225,11 +228,11 @@ Add `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` statements to `S
 
 **v0.1 (done):** free-model router with usage tracking and automatic switching, search/replace edits, approval cards, shadow-git Undo, file search/read/list, approved shell commands, keychain storage, chat saved to SQLite.
 
+**v0.2 so far:** text-mode tool calls for models without native tools, JSON repair, Ollama tool detection, back-off cooldowns, learned size limits, multi-file reads, chat history (☰ History sidebar: reopen, delete, all folders; the full conversation is saved in `session_state`).
+
 **Next (v0.2 candidates):**
 - Reorder or disable models in the chain from the UI
-- Reopen past chats (messages are already saved)
 - Show token and rate-limit warnings before a request is sent
-- Text-based tool-call fallback for free models without native tool support
 - Code signing for Windows and macOS installers
 
 **Later (v2):** MCP client support (`mcp.rs` is a placeholder).

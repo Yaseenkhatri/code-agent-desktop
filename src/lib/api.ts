@@ -40,6 +40,8 @@ export interface ModelStatus {
   provider: ProviderId;
   model: string;
   context_window: number;
+  /** False: the model runs tools in text mode. */
+  supports_tools: boolean;
   state: ModelState;
   cooldown_until: number | null;
   reason: string | null;
@@ -57,6 +59,28 @@ export interface ApprovalRequest {
   kind: "edit" | "command";
   title: string;
   detail: string;
+}
+
+export interface SessionSummary {
+  id: string;
+  /** First 60 characters of the first prompt. */
+  title: string;
+  workspace_dir: string;
+  created_at: number;
+  /** Time of the newest message (ms). */
+  updated_at: number;
+  message_count: number;
+}
+
+export type HistoryItem =
+  | { kind: "user"; text: string }
+  | { kind: "assistant"; text: string }
+  | { kind: "tool"; name: string; summary: string; ok: boolean };
+
+export interface OpenedSession {
+  id: string;
+  workspace_dir: string;
+  items: HistoryItem[];
 }
 
 export interface RestoreReport {
@@ -78,6 +102,10 @@ export const api = {
   removeApiKey: (provider: ProviderId) => invoke<RefreshResult>("remove_api_key", { provider }),
   refreshModels: () => invoke<RefreshResult>("refresh_models"),
   getModelStatus: () => invoke<ModelStatus[]>("get_model_status"),
+  listSessions: (workspaceDir?: string) =>
+    invoke<SessionSummary[]>("list_sessions", { workspaceDir: workspaceDir ?? null }),
+  openSession: (sessionId: string) => invoke<OpenedSession>("open_session", { sessionId }),
+  deleteSession: (sessionId: string) => invoke<void>("delete_session", { sessionId }),
 };
 
 export const PROVIDER_LABELS: Record<ProviderId, string> = {

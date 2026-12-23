@@ -76,7 +76,15 @@ impl ModelCandidate {
     }
 }
 
-/// Fetches the free, tool-capable models a provider offers right now.
+/// Free models without native tool support are used in text mode (see
+/// `llm/text_tools.rs`); this many at most join the chain.
+const MAX_TEXT_MODE_MODELS: usize = 5;
+/// Smallest context a text-mode model needs to fit the tool instructions
+/// plus a useful amount of code.
+const MIN_TEXT_MODE_CONTEXT: u64 = 16_000;
+
+/// Fetches the free models a provider offers right now. Models without
+/// native tool support are included and marked, to run in text mode.
 /// OpenAI is paid, so it is never added automatically.
 pub async fn discover(
     http: &reqwest::Client,
@@ -97,7 +105,39 @@ pub async fn discover(
         return Err(format!("{} returned HTTP {}", provider.id(), resp.status()));
     }
     let body: Value = resp.json().await.map_err(|e| e.to_string())?;
-    Ok(parse_models(provider, &body))
+    let mut models = parse_models(provider, &body);
+    if provider == Provider::Ollama {
+        mark_ollama_tool_support(http, &mut models).await;
+    }
+    Ok(models)
+}
+
+/// Ollama's model list doesn't say which models support tools, and a
+/// native tool request to one that doesn't fails. `/api/show` reports it
+/// per model; anything unconfirmed runs in text mode, which works for all.
+async fn mark_ollama_tool_support(http: &reqwest::Client, models: &mut [ModelCandidate]) {
+    let checks = futures_util::future::join_all(models.iter().map(|m| async move {
+        let resp = http
+            .post("http://localhost:11434/api/show")
+            .json(&serde_json::json!({ "model": m.model }))
+            .send()
+            .await
+            .ok()?;
+        let body: Value = resp.json().await.ok()?;
+        Some(ollama_supports_tools(&body))
+    }))
+    .await;
+    for (m, supports) in models.iter_mut().zip(checks) {
+        m.supports_tools = supports.unwrap_or(false);
+    }
+}
+
+/// Reads `capabilities` from an Ollama `/api/show` reply. Older Ollama
+/// versions don't send it, so a missing list means no.
+pub fn ollama_supports_tools(show: &Value) -> bool {
+    show["capabilities"]
+        .as_array()
+        .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("tools")))
 }
 
 pub fn parse_models(provider: Provider, body: &Value) -> Vec<ModelCandidate> {
@@ -108,17 +148,31 @@ pub fn parse_models(provider: Provider, body: &Value) -> Vec<ModelCandidate> {
                 .as_array()
                 .unwrap_or(&empty)
                 .iter()
-                .filter(|m| is_openrouter_free(m) && has_tools_param(m))
+                .filter(|m| is_openrouter_free(m))
                 .filter_map(|m| {
                     Some(ModelCandidate {
                         provider,
                         model: m["id"].as_str()?.to_string(),
                         context_window: m["context_length"].as_u64().unwrap_or(8192),
-                        supports_tools: true,
+                        supports_tools: has_tools_param(m),
                     })
                 })
+                // Text mode spends part of the context on tool instructions.
+                .filter(|m| m.supports_tools || m.context_window >= MIN_TEXT_MODE_CONTEXT)
                 .collect();
-            models.sort_by_key(|m| std::cmp::Reverse(m.context_window));
+            // Native tool support first (more reliable), then largest context.
+            models.sort_by_key(|m| {
+                (
+                    std::cmp::Reverse(m.supports_tools),
+                    std::cmp::Reverse(m.context_window),
+                )
+            });
+            // Text-mode models are a fallback: keep a few, not the whole list.
+            let mut text_mode = 0;
+            models.retain(|m| {
+                text_mode += usize::from(!m.supports_tools);
+                m.supports_tools || text_mode <= MAX_TEXT_MODE_MODELS
+            });
             models
         }
         Provider::Groq => body["data"]
@@ -146,7 +200,8 @@ pub fn parse_models(provider: Provider, body: &Value) -> Vec<ModelCandidate> {
                     provider,
                     model: id.to_string(),
                     context_window: 8192,
-                    supports_tools: true,
+                    // Confirmed per model by `mark_ollama_tool_support`.
+                    supports_tools: false,
                 })
             })
             .collect(),
@@ -154,15 +209,21 @@ pub fn parse_models(provider: Provider, body: &Value) -> Vec<ModelCandidate> {
     }
 }
 
+/// Free means every listed price is zero: tokens, but also per-request,
+/// image, web-search and reasoning fees. A model with no price list counts
+/// only if its id ends in `:free`.
 fn is_openrouter_free(m: &Value) -> bool {
-    let id = m["id"].as_str().unwrap_or_default();
-    let price_zero = |field: &str| {
-        m["pricing"][field]
-            .as_str()
-            .and_then(|p| p.parse::<f64>().ok())
-            .is_some_and(|p| p == 0.0)
+    let Some(prices) = m["pricing"].as_object().filter(|p| !p.is_empty()) else {
+        return m["id"].as_str().is_some_and(|id| id.ends_with(":free"));
     };
-    id.ends_with(":free") || (price_zero("prompt") && price_zero("completion"))
+    prices.values().all(|v| {
+        let price = match v {
+            Value::String(s) => s.trim().parse::<f64>().ok(),
+            Value::Number(n) => n.as_f64(),
+            _ => None,
+        };
+        price == Some(0.0)
+    })
 }
 
 fn has_tools_param(m: &Value) -> bool {
@@ -263,7 +324,10 @@ pub async fn identify_key(http: &reqwest::Client, key: &str) -> Result<Provider,
 
 /// Default chain order: Groq (fast, generous free tier), then OpenRouter free
 /// models (largest context first), then local Ollama.
-pub fn build_chain(mut discovered: Vec<ModelCandidate>, max: usize) -> Vec<ModelCandidate> {
+pub fn build_chain(
+    mut discovered: Vec<ModelCandidate>,
+    per_provider: usize,
+) -> Vec<ModelCandidate> {
     let rank = |p: Provider| match p {
         Provider::Groq => 0,
         Provider::OpenRouter => 1,
@@ -271,7 +335,12 @@ pub fn build_chain(mut discovered: Vec<ModelCandidate>, max: usize) -> Vec<Model
         Provider::OpenAI => 3,
     };
     discovered.sort_by_key(|c| rank(c.provider)); // stable: keeps per-provider order
-    discovered.truncate(max);
+    let mut taken: std::collections::HashMap<Provider, usize> = std::collections::HashMap::new();
+    discovered.retain(|c| {
+        let n = taken.entry(c.provider).or_default();
+        *n += 1;
+        *n <= per_provider
+    });
     discovered
 }
 
@@ -294,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn openrouter_keeps_only_free_tool_models() {
+    fn openrouter_keeps_free_models_native_tools_first() {
         let body = json!({"data": [
             {"id": "a/model:free", "context_length": 32000, "supported_parameters": ["tools"],
              "pricing": {"prompt": "0", "completion": "0"}},
@@ -303,11 +372,63 @@ mod tests {
             {"id": "c/free-no-tools:free", "context_length": 64000, "supported_parameters": [],
              "pricing": {"prompt": "0", "completion": "0"}},
             {"id": "d/big:free", "context_length": 128000, "supported_parameters": ["tools", "temperature"],
+             "pricing": {"prompt": "0", "completion": "0"}},
+            {"id": "e/tiny-no-tools:free", "context_length": 8192, "supported_parameters": [],
              "pricing": {"prompt": "0", "completion": "0"}}
         ]});
         let models = parse_models(Provider::OpenRouter, &body);
-        let ids: Vec<&str> = models.iter().map(|m| m.model.as_str()).collect();
-        assert_eq!(ids, ["d/big:free", "a/model:free"]);
+        let ids: Vec<(&str, bool)> = models
+            .iter()
+            .map(|m| (m.model.as_str(), m.supports_tools))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("d/big:free", true),
+                ("a/model:free", true),
+                ("c/free-no-tools:free", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn openrouter_free_means_every_price_is_zero() {
+        let free = json!({"id": "a:free", "pricing": {"prompt": "0", "completion": "0", "request": "0", "image": "0"}});
+        assert!(is_openrouter_free(&free));
+        let request_fee = json!({"id": "b:free", "pricing": {"prompt": "0", "completion": "0", "request": "0.002"}});
+        assert!(!is_openrouter_free(&request_fee));
+        // OpenRouter's auto-router lists -1 (variable price).
+        let variable =
+            json!({"id": "openrouter/auto", "pricing": {"prompt": "-1", "completion": "-1"}});
+        assert!(!is_openrouter_free(&variable));
+        assert!(is_openrouter_free(&json!({"id": "c:free"})));
+        assert!(!is_openrouter_free(&json!({"id": "d/paid"})));
+    }
+
+    #[test]
+    fn openrouter_caps_text_mode_models() {
+        let data: Vec<Value> = (0..8)
+            .map(|i| {
+                json!({"id": format!("m{i}:free"), "context_length": 32000 + i,
+                       "supported_parameters": [], "pricing": {"prompt": "0", "completion": "0"}})
+            })
+            .collect();
+        let models = parse_models(Provider::OpenRouter, &json!({ "data": data }));
+        assert_eq!(models.len(), MAX_TEXT_MODE_MODELS);
+        assert!(models.iter().all(|m| !m.supports_tools));
+        assert_eq!(models[0].model, "m7:free");
+    }
+
+    #[test]
+    fn reads_ollama_tool_capability() {
+        assert!(ollama_supports_tools(
+            &json!({"capabilities": ["completion", "tools"]})
+        ));
+        assert!(!ollama_supports_tools(
+            &json!({"capabilities": ["completion", "vision"]})
+        ));
+        // Older Ollama: no capabilities field, so text mode.
+        assert!(!ollama_supports_tools(&json!({"modelfile": "..."})));
     }
 
     #[test]
@@ -340,5 +461,23 @@ mod tests {
         );
         let order: Vec<&str> = chain.iter().map(|m| m.model.as_str()).collect();
         assert_eq!(order, ["g", "r", "o"]);
+    }
+
+    #[test]
+    fn chain_keeps_every_provider_when_one_has_many_models() {
+        let c = |provider, model: String| ModelCandidate {
+            provider,
+            model,
+            context_window: 32_000,
+            supports_tools: true,
+        };
+        let mut found: Vec<ModelCandidate> = (0..20)
+            .map(|i| c(Provider::Groq, format!("g{i}")))
+            .collect();
+        found.push(c(Provider::OpenRouter, "r0".into()));
+        let chain = build_chain(found, 8);
+        assert_eq!(chain.len(), 9);
+        assert_eq!(chain[0].model, "g0");
+        assert_eq!(chain[8].model, "r0", "OpenRouter must survive the cap");
     }
 }

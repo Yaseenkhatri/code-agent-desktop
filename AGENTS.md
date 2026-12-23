@@ -24,19 +24,21 @@ code-agent-desktop/
 │   ├── App.tsx                      # Layout: header, chat, model panel
 │   ├── lib/api.ts                   # Typed wrappers for every Tauri command
 │   ├── hooks/useAgent.ts            # Chat state from agent:* events
-│   └── components/                  # ChatView, ApprovalCard (diff), ModelPanel (usage), SettingsModal (keys)
+│   └── components/                  # ChatView, ApprovalCard (diff), HistoryPanel (past chats), ModelPanel (usage), SettingsModal (keys)
 └── src-tauri/src/
     ├── lib.rs                       # Tauri builder, state, invoke_handler
-    ├── agent.rs                     # Agent loop, tools schema, approvals, JSON repair, context compaction
+    ├── agent.rs                     # Agent loop, tools schema, approvals, context compaction
     ├── commands.rs                  # Settings commands: keys, model chain, usage status
     ├── db.rs                        # SQLite schema & queries
     ├── secrets.rs                   # OS keychain key store
     ├── mcp.rs                       # MCP stub (v2)
     ├── llm/
     │   ├── client.rs                # OpenAI-compatible SSE streaming client
+    │   ├── json_repair.rs           # Tolerant parsing of almost-JSON tool arguments
     │   ├── providers.rs             # Provider presets, free-model discovery, chain order
     │   ├── ratelimit.rs             # Rate-limit header parsing, failure classification
-    │   └── router.rs                # Free-model router: pick, switch, cooldowns, usage
+    │   ├── router.rs                # Free-model router: pick, switch, cooldowns, usage
+    │   └── text_tools.rs            # Parses tool calls written as plain text (models without native tools)
     └── tools/
         ├── fs_tools.rs              # Path guard, list, read, search, unified diff
         ├── edit.rs                  # Search/replace edit engine
@@ -45,7 +47,7 @@ code-agent-desktop/
 ```
 
 ### Events (Rust → UI)
-`agent:token`, `agent:discard` (drop partial text after a model switch), `agent:turn_break`, `agent:model`, `agent:tool`, `agent:approval_required`, `agent:status`, `agent:checkpoints`, `usage:updated`.
+`agent:session` (id of the chat a turn runs in), `agent:token`, `agent:discard` (drop partial text after a model switch), `agent:turn_break`, `agent:model`, `agent:tool`, `agent:approval_required`, `agent:status`, `agent:checkpoints`, `usage:updated`.
 
 ---
 

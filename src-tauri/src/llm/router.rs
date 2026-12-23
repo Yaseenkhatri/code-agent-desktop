@@ -16,13 +16,16 @@ use sqlx::SqlitePool;
 use super::client::{self, Completion};
 use super::providers::{self, ModelCandidate, Provider};
 use super::ratelimit::{Failure, RateInfo};
+use super::text_tools::{self, StreamFilter};
 use super::{Message, Usage, estimate_tokens, now_ms};
 use crate::db;
 use crate::secrets::KeyStore;
 
 /// Tokens reserved for the model's reply when checking context fit.
 const OUTPUT_RESERVE: u64 = 2048;
-const MAX_CHAIN: usize = 15;
+/// Most models each provider contributes, so one provider with many free
+/// models (Groq) can't push the others (the fallback) out of the chain.
+const MAX_PER_PROVIDER: usize = 8;
 
 /// Events the router reports while serving one request.
 #[derive(Debug, Clone)]
@@ -42,6 +45,34 @@ struct LimitState {
     cooldown_until: Option<i64>,
     reason: Option<String>,
     last_rate: RateInfo,
+    /// Failures in a row since the last success; drives `backoff_until`.
+    strikes: u32,
+    /// Largest request (in our token estimate) the model accepts, learned
+    /// from a "request too large" error such as Groq's per-minute caps.
+    max_request_tokens: Option<u64>,
+}
+
+/// Converts a provider's stated limit into our token estimate, using the
+/// refused request's size in both units: our `needed` vs its `requested`.
+fn learned_cap(limit: u64, requested: Option<u64>, needed: u64) -> u64 {
+    match requested {
+        Some(r) if r > 0 => (limit as u128 * needed as u128 / r as u128) as u64,
+        _ => limit,
+    }
+}
+
+/// Cooldown for a model that keeps failing. Free models often refuse with
+/// a bare 429 and no reset time, so the provider's guess (or our 60 s
+/// default) is stretched: 5, then 15, then 30 minutes for repeat failures.
+fn backoff_until(provider_until: i64, strikes: u32, now: i64) -> i64 {
+    const MIN: i64 = 60_000;
+    let floor = match strikes {
+        0 | 1 => 0,
+        2 => 5 * MIN,
+        3 => 15 * MIN,
+        _ => 30 * MIN,
+    };
+    provider_until.max(now + floor)
 }
 
 /// Per-model status for the usage panel.
@@ -51,6 +82,8 @@ pub struct ModelStatus {
     pub provider: Provider,
     pub model: String,
     pub context_window: u64,
+    /// False for models that run tools in text mode.
+    pub supports_tools: bool,
     /// "ready" | "cooling" | "no_key" | "auth_failed"
     pub state: &'static str,
     pub cooldown_until: Option<i64>,
@@ -98,7 +131,7 @@ impl ModelRouter {
                 LimitState {
                     cooldown_until: Some(until),
                     reason: Some(reason),
-                    last_rate: RateInfo::default(),
+                    ..LimitState::default()
                 },
             );
         }
@@ -146,7 +179,7 @@ impl ModelRouter {
                 Err(e) => errors.push(e),
             }
         }
-        let chain = providers::build_chain(found, MAX_CHAIN);
+        let chain = providers::build_chain(found, MAX_PER_PROVIDER);
         let json = serde_json::to_string(&chain).map_err(|e| e.to_string())?;
         db::set_setting(&self.pool, "model_chain", &json)
             .await
@@ -159,7 +192,6 @@ impl ModelRouter {
     fn pick(
         &self,
         needed_tokens: u64,
-        needs_tools: bool,
         skip: &HashSet<String>,
         now: i64,
     ) -> Result<ModelCandidate, String> {
@@ -182,10 +214,11 @@ impl ModelRouter {
             {
                 continue;
             }
-            if needs_tools && !c.supports_tools {
-                continue;
-            }
-            if c.context_window < needed_tokens {
+            let learned = limits
+                .get(&key)
+                .and_then(|l| l.max_request_tokens)
+                .unwrap_or(u64::MAX);
+            if c.context_window.min(learned) < needed_tokens {
                 too_small += 1;
                 continue;
             }
@@ -233,7 +266,7 @@ impl ModelRouter {
         let mut skip = HashSet::new();
         let mut reason: Option<String> = None;
         loop {
-            let candidate = self.pick(needed, tools.is_some(), &skip, now_ms())?;
+            let candidate = self.pick(needed, &skip, now_ms())?;
             let key = candidate.key();
             *self.active.lock().expect("active lock") = Some(key.clone());
             on(RouterEvent::ModelSelected {
@@ -242,21 +275,41 @@ impl ModelRouter {
             });
 
             let api_key = self.keys.get(candidate.provider);
+            // Models without native tool support get the tools as text.
+            let text_tools = tools.filter(|_| !candidate.supports_tools);
+            let text_messages = text_tools.map(|t| text_tools::to_text_messages(messages, t));
+            let mut filter = StreamFilter::default();
             let result = {
-                let mut on_token = |t: &str| on(RouterEvent::Token(t.to_string()));
+                let mut on_token = |t: &str| {
+                    let shown = if text_tools.is_some() {
+                        filter.push(t)
+                    } else {
+                        t.to_string()
+                    };
+                    if !shown.is_empty() {
+                        on(RouterEvent::Token(shown));
+                    }
+                };
                 client::stream_chat(
                     &self.http,
                     &candidate,
                     api_key.as_deref(),
-                    messages,
-                    tools,
+                    text_messages.as_deref().unwrap_or(messages),
+                    if text_tools.is_some() { None } else { tools },
                     &mut on_token,
                 )
                 .await
             };
 
             match result {
-                Ok(completion) => {
+                Ok(mut completion) => {
+                    if let Some(t) = text_tools {
+                        let rest = filter.finish();
+                        if !rest.is_empty() {
+                            on(RouterEvent::Token(rest));
+                        }
+                        apply_text_tool_calls(&mut completion, t, now_ms());
+                    }
                     let usage = completion.usage.unwrap_or(Usage {
                         prompt_tokens: size,
                         completion_tokens: estimate_tokens(&completion.content),
@@ -271,7 +324,7 @@ impl ModelRouter {
                     }
                     let _ = db::record_usage(&self.pool, today(now_ms()), &key, 0, 0, true).await;
                     reason = Some(
-                        self.after_failure(&candidate, e.failure, e.rate, &mut skip)
+                        self.after_failure(&candidate, e.failure, e.rate, needed, &mut skip)
                             .await?,
                     );
                 }
@@ -285,6 +338,7 @@ impl ModelRouter {
             let mut limits = self.limits.lock().expect("limits lock");
             let state = limits.entry(key.to_string()).or_default();
             state.last_rate = rate.clone();
+            state.strikes = 0;
             state.cooldown_until = exhausted;
             state.reason = exhausted.map(|_| "quota used up; waiting for reset".to_string());
         }
@@ -309,19 +363,44 @@ impl ModelRouter {
         candidate: &ModelCandidate,
         failure: Failure,
         rate: RateInfo,
+        needed: u64,
         skip: &mut HashSet<String>,
     ) -> Result<String, String> {
         let key = candidate.key();
+        let strikes = {
+            let mut limits = self.limits.lock().expect("limits lock");
+            let state = limits.entry(key.clone()).or_default();
+            state.strikes += 1;
+            state.strikes
+        };
+        let now = now_ms();
         let (cooldown, reason) = match failure {
-            Failure::RateLimited { until, message } => {
-                (Some(until), format!("rate limited: {message}"))
-            }
+            Failure::RateLimited { until, message } => (
+                Some(backoff_until(until, strikes, now)),
+                format!("rate limited: {message}"),
+            ),
             Failure::ModelUnavailable { until, message } => {
                 (Some(until), format!("unavailable: {message}"))
             }
-            Failure::Transient { until, message } => (Some(until), format!("error: {message}")),
-            Failure::TooLarge { message } => {
+            Failure::Transient { until, message } => (
+                Some(backoff_until(until, strikes, now)),
+                format!("error: {message}"),
+            ),
+            Failure::TooLarge {
+                message,
+                limit,
+                requested,
+            } => {
                 skip.insert(key.clone());
+                // Remember the size limit so later, still-large requests skip
+                // this model instead of failing on it at every step.
+                if let Some(limit) = limit {
+                    let cap = learned_cap(limit, requested, needed);
+                    let mut limits = self.limits.lock().expect("limits lock");
+                    let state = limits.entry(key.clone()).or_default();
+                    state.max_request_tokens =
+                        Some(state.max_request_tokens.map_or(cap, |c| c.min(cap)));
+                }
                 (None, format!("request too large: {message}"))
             }
             Failure::Auth { message } => {
@@ -384,6 +463,7 @@ impl ModelRouter {
                     provider: c.provider,
                     model: c.model,
                     context_window: c.context_window,
+                    supports_tools: c.supports_tools,
                     state,
                     cooldown_until: cooling,
                     reason: if state == "ready" { None } else { limit.reason },
@@ -400,6 +480,24 @@ impl ModelRouter {
     }
 }
 
+/// Reads the tool calls out of a text-mode reply. Ids get a timestamp so
+/// they stay unique across turns, as the native API requires.
+fn apply_text_tool_calls(completion: &mut Completion, tools: &Value, now: i64) {
+    let parsed =
+        text_tools::parse_text_tool_calls(&completion.content, &text_tools::tool_names(tools));
+    completion.content = parsed.text;
+    completion.tool_calls = parsed
+        .calls
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut c)| {
+            c.id = format!("text_{now}_{i}");
+            c
+        })
+        .collect();
+    completion.tool_errors = parsed.errors;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +512,103 @@ mod tests {
         }
     }
 
+    #[test]
+    fn text_mode_reply_becomes_tool_calls_with_unique_ids() {
+        let tools = serde_json::json!([
+            {"type": "function", "function": {"name": "read_file", "parameters": {}}}
+        ]);
+        let mut c = Completion {
+            content: "Checking.
+<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"}}</tool_call>
+<tool_call>oops</tool_call>"
+                .into(),
+            tool_calls: Vec::new(),
+            usage: None,
+            rate: RateInfo::default(),
+            tool_errors: Vec::new(),
+        };
+        apply_text_tool_calls(&mut c, &tools, 42);
+        assert_eq!(c.content, "Checking.");
+        assert_eq!(c.tool_calls.len(), 1);
+        assert_eq!(c.tool_calls[0].id, "text_42_0");
+        assert_eq!(c.tool_calls[0].function.name, "read_file");
+        assert_eq!(c.tool_errors.len(), 1);
+    }
+
+    #[test]
+    fn backoff_grows_with_repeated_failures() {
+        let now = 1_000_000;
+        let provider = now + 60_000;
+        assert_eq!(backoff_until(provider, 1, now), provider);
+        assert_eq!(backoff_until(provider, 2, now), now + 5 * 60_000);
+        assert_eq!(backoff_until(provider, 3, now), now + 15 * 60_000);
+        assert_eq!(backoff_until(provider, 9, now), now + 30 * 60_000);
+        // A longer reset reported by the provider always wins.
+        let daily = now + 6 * 60 * 60_000;
+        assert_eq!(backoff_until(daily, 2, now), daily);
+    }
+
+    #[tokio::test]
+    async fn repeated_rate_limits_back_off_and_success_resets() {
+        let r = router_with(vec![local("a", 32_000), local("b", 32_000)]).await;
+        let a = local("a", 32_000);
+        let limited = || Failure::RateLimited {
+            until: now_ms() + 60_000,
+            message: "Provider returned error".into(),
+        };
+        for _ in 0..2 {
+            r.after_failure(
+                &a,
+                limited(),
+                RateInfo::default(),
+                1000,
+                &mut HashSet::new(),
+            )
+            .await
+            .unwrap();
+        }
+        let until = r.limits.lock().unwrap()["ollama/a"].cooldown_until.unwrap();
+        assert!(until >= now_ms() + 4 * 60_000, "second strike waits ~5 min");
+
+        let usage = Usage {
+            prompt_tokens: 1,
+            completion_tokens: 1,
+        };
+        r.after_success("ollama/a", &RateInfo::default(), usage)
+            .await;
+        assert_eq!(r.limits.lock().unwrap()["ollama/a"].strikes, 0);
+    }
+
+    #[test]
+    fn learned_cap_converts_provider_tokens_to_our_estimate() {
+        // We estimated 10k, the provider counted 12k and allows 6k: our
+        // estimate must stay under 5k for the request to fit.
+        assert_eq!(learned_cap(6000, Some(12_000), 10_000), 5000);
+        assert_eq!(learned_cap(6000, None, 10_000), 6000);
+    }
+
+    #[tokio::test]
+    async fn learned_size_limit_skips_model_for_later_requests() {
+        let r = router_with(vec![local("a", 32_000), local("b", 32_000)]).await;
+        r.after_failure(
+            &local("a", 32_000),
+            Failure::TooLarge {
+                message: "TPM".into(),
+                limit: Some(8000),
+                requested: Some(9000),
+            },
+            RateInfo::default(),
+            9000,
+            &mut HashSet::new(),
+        )
+        .await
+        .unwrap();
+        // A fresh request that is still too big skips "a"...
+        assert_eq!(r.pick(9000, &HashSet::new(), 0).unwrap().model, "b");
+        // ...but a small one may use it again.
+        assert_eq!(r.pick(2000, &HashSet::new(), 0).unwrap().model, "a");
+    }
+
     async fn router_with(chain: Vec<ModelCandidate>) -> ModelRouter {
         let router = ModelRouter::load(db::init_in_memory().await).await.unwrap();
         *router.chain.write().unwrap() = chain;
@@ -423,7 +618,7 @@ mod tests {
     #[tokio::test]
     async fn picks_first_model_in_chain() {
         let r = router_with(vec![local("a", 32_000), local("b", 32_000)]).await;
-        let picked = r.pick(1000, true, &HashSet::new(), 0).unwrap();
+        let picked = r.pick(1000, &HashSet::new(), 0).unwrap();
         assert_eq!(picked.model, "a");
     }
 
@@ -439,12 +634,13 @@ mod tests {
                     message: "limit".into(),
                 },
                 RateInfo::default(),
+                1000,
                 &mut HashSet::new(),
             )
             .await
             .unwrap();
         assert!(reason.contains("rate limited"));
-        let picked = r.pick(1000, true, &HashSet::new(), now_ms()).unwrap();
+        let picked = r.pick(1000, &HashSet::new(), now_ms()).unwrap();
         assert_eq!(picked.model, "b");
 
         // Cooldown survives a restart via the database.
@@ -462,24 +658,15 @@ mod tests {
                 ..LimitState::default()
             },
         );
-        assert_eq!(
-            r.pick(1000, true, &HashSet::new(), 4_000).unwrap().model,
-            "b"
-        );
-        assert_eq!(
-            r.pick(1000, true, &HashSet::new(), 6_000).unwrap().model,
-            "a"
-        );
+        assert_eq!(r.pick(1000, &HashSet::new(), 4_000).unwrap().model, "b");
+        assert_eq!(r.pick(1000, &HashSet::new(), 6_000).unwrap().model, "a");
     }
 
     #[tokio::test]
     async fn skips_models_too_small_for_the_request() {
         let r = router_with(vec![local("small", 8_000), local("big", 128_000)]).await;
-        assert_eq!(
-            r.pick(20_000, true, &HashSet::new(), 0).unwrap().model,
-            "big"
-        );
-        let err = r.pick(500_000, true, &HashSet::new(), 0).unwrap_err();
+        assert_eq!(r.pick(20_000, &HashSet::new(), 0).unwrap().model, "big");
+        let err = r.pick(500_000, &HashSet::new(), 0).unwrap_err();
         assert!(err.contains("too large"));
     }
 
@@ -493,7 +680,7 @@ mod tests {
                 ..LimitState::default()
             },
         );
-        let err = r.pick(1000, true, &HashSet::new(), 0).unwrap_err();
+        let err = r.pick(1000, &HashSet::new(), 0).unwrap_err();
         assert!(err.contains("next one frees up in 30s"), "{err}");
     }
 
@@ -505,14 +692,17 @@ mod tests {
             &local("a", 32_000),
             Failure::TooLarge {
                 message: "TPM".into(),
+                limit: None,
+                requested: None,
             },
             RateInfo::default(),
+            1000,
             &mut skip,
         )
         .await
         .unwrap();
-        assert_eq!(r.pick(1000, true, &skip, 0).unwrap().model, "b");
-        assert_eq!(r.pick(1000, true, &HashSet::new(), 0).unwrap().model, "a");
+        assert_eq!(r.pick(1000, &skip, 0).unwrap().model, "b");
+        assert_eq!(r.pick(1000, &HashSet::new(), 0).unwrap().model, "a");
     }
 
     #[tokio::test]

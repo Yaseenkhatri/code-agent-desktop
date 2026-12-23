@@ -78,6 +78,14 @@ export function ModelPanel({ models, refreshing, onRefresh }: Props) {
                 <span className="w-4 text-right text-[10px] text-zinc-600">{i + 1}</span>
                 <span className={`h-2 w-2 shrink-0 rounded-full ${style.dot}`} />
                 <span className="truncate font-mono text-xs text-zinc-200">{m.model}</span>
+                {!m.supports_tools && (
+                  <span
+                    className="shrink-0 rounded bg-zinc-800 px-1 text-[10px] text-zinc-400"
+                    title="No native tool support: tools run through text. Works, but less reliably."
+                  >
+                    text mode
+                  </span>
+                )}
                 {m.active && <span className="ml-auto shrink-0 text-[10px] text-sky-400">in use</span>}
               </div>
               <div className="mt-1 pl-8 text-[11px] leading-4 text-zinc-500">

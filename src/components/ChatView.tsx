@@ -21,32 +21,41 @@ const TOOL_LABELS: Record<string, string> = {
   run_command: "Ran",
 };
 
-function Item({ item, onResolve }: { item: ChatItem; onResolve: Props["onResolve"] }) {
+function Item({
+  item,
+  onResolve,
+  onContinue,
+}: {
+  item: ChatItem;
+  onResolve: Props["onResolve"];
+  /** Set only on the last item while idle, so the button never repeats. */
+  onContinue?: () => void;
+}) {
   switch (item.kind) {
     case "user":
       return (
-        <div className="ml-auto max-w-[85%] whitespace-pre-wrap rounded-lg bg-sky-900/40 px-3 py-2 text-sm text-zinc-100">
+        <div className="ml-auto max-w-[85%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-lg bg-sky-900/40 px-3 py-2 text-sm text-zinc-100">
           {item.text}
         </div>
       );
     case "assistant":
       return (
-        <div className="max-w-[95%] whitespace-pre-wrap text-sm leading-6 text-zinc-200">
+        <div className="max-w-[95%] whitespace-pre-wrap [overflow-wrap:anywhere] text-sm leading-6 text-zinc-200">
           {item.text}
           {item.open && <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-zinc-400 align-middle" />}
         </div>
       );
     case "tool":
       return (
-        <div className={`font-mono text-xs ${item.ok ? "text-zinc-500" : "text-red-400"}`}>
+        <div className={`[overflow-wrap:anywhere] font-mono text-xs ${item.ok ? "text-zinc-500" : "text-red-400"}`}>
           {item.ok ? "✓" : "✗"} {TOOL_LABELS[item.name] ?? item.name} {item.summary}
         </div>
       );
     case "switch":
       return (
-        <div className="rounded border border-sky-800/50 bg-sky-950/30 px-3 py-1.5 text-xs text-sky-300">
-          Switched to <span className="font-mono">{item.model}</span>
-          <div className="truncate text-sky-400/70" title={item.reason}>
+        <div className="min-w-0 rounded border border-sky-800/50 bg-sky-950/30 px-3 py-1.5 text-xs text-sky-300">
+          Switched to <span className="font-mono [overflow-wrap:anywhere]">{item.model}</span>
+          <div className="line-clamp-2 [overflow-wrap:anywhere] text-sky-400/70" title={item.reason}>
             Previous model: {item.reason}
           </div>
         </div>
@@ -56,11 +65,19 @@ function Item({ item, onResolve }: { item: ChatItem; onResolve: Props["onResolve
     case "notice":
       return (
         <div
-          className={`rounded px-3 py-2 text-sm ${
+          className={`rounded px-3 py-2 text-sm [overflow-wrap:anywhere] ${
             item.tone === "error" ? "bg-red-950/50 text-red-300" : "bg-zinc-800 text-zinc-300"
           }`}
         >
           {item.text}
+          {item.canContinue && onContinue && (
+            <button
+              onClick={onContinue}
+              className="ml-3 rounded bg-sky-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-sky-500"
+            >
+              Continue
+            </button>
+          )}
         </div>
       );
   }
@@ -81,15 +98,20 @@ export function ChatView({ items, busy, status, disabled, placeholder, onSend, o
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex-1 space-y-3 overflow-y-auto px-6 py-4">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex-1 space-y-3 overflow-x-hidden overflow-y-auto px-6 py-4">
         {items.length === 0 && (
           <div className="mt-24 text-center text-sm text-zinc-500">
             Ask the agent to explain, fix, or change code in your project.
           </div>
         )}
         {items.map((item, i) => (
-          <Item key={i} item={item} onResolve={onResolve} />
+          <Item
+            key={i}
+            item={item}
+            onResolve={onResolve}
+            onContinue={i === items.length - 1 && !busy ? () => onSend("continue") : undefined}
+          />
         ))}
         {busy && status && <div className="animate-pulse text-xs text-zinc-500">{status}</div>}
         <div ref={bottom} />

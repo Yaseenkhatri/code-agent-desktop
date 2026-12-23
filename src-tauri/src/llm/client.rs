@@ -13,12 +13,17 @@ use super::{FunctionCall, Message, ToolCall, Usage, now_ms};
 /// If no bytes arrive for this long mid-stream, treat the model as stuck.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// Longest reply requested from a model.
+pub const MAX_REPLY_TOKENS: u64 = 4096;
+
 #[derive(Debug, Clone, Default)]
 pub struct Completion {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<Usage>,
     pub rate: RateInfo,
+    /// Tool calls a text-mode model wrote but that could not be read.
+    pub tool_errors: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -51,6 +56,9 @@ pub async fn stream_chat(
         "messages": messages,
         "stream": true,
         "stream_options": { "include_usage": true },
+        // Without a cap, providers assume the model's full output length,
+        // which alone can exceed a free tier's output-tokens-per-minute limit.
+        "max_tokens": MAX_REPLY_TOKENS,
     });
     // Groq reports usage in its own `x_groq` field; don't send a parameter it may reject.
     if candidate.provider == Provider::Groq {
@@ -236,6 +244,7 @@ impl Accumulator {
             tool_calls: self.calls,
             usage: self.usage,
             rate,
+            tool_errors: Vec::new(),
         }
     }
 }

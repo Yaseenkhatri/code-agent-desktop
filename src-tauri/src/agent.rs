@@ -14,12 +14,19 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Notify, oneshot};
 
 use crate::db;
+use crate::llm::json_repair::repair_json;
 use crate::llm::router::{ModelRouter, RouterEvent};
 use crate::llm::{Message, ToolCall, estimate_tokens, now_ms};
 use crate::tools::checkpoint::{Checkpoints, RestoreReport};
 use crate::tools::{edit, fs_tools, shell_tool};
 
 const MAX_STEPS: usize = 30;
+/// Most files one `read_file` call may read.
+const MAX_FILES_PER_READ: usize = 5;
+/// Sent after an unreadable text-mode tool call. Chat history hides these.
+const RETRY_TOOL_CALL: &str = "Write the tool call again as one <tool_call> block holding {\"name\": ..., \"arguments\": {...}}.";
+/// Most chats the history list returns.
+const MAX_HISTORY: i64 = 200;
 const MAX_TOOL_OUTPUT: usize = 12_000;
 /// Old tool outputs are trimmed once the conversation passes this size,
 /// so it keeps fitting free-tier per-minute token limits.
@@ -165,6 +172,163 @@ fn emit_checkpoints(app: &AppHandle, state: &AgentState) {
     let _ = app.emit("agent:checkpoints", count);
 }
 
+/// One entry of a reopened chat, as the chat view shows it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum HistoryItem {
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        name: String,
+        summary: String,
+        ok: bool,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct OpenedSession {
+    id: String,
+    workspace_dir: String,
+    items: Vec<HistoryItem>,
+}
+
+/// Past chats, most recently used first; `workspace_dir` limits them to
+/// one project folder.
+#[tauri::command]
+pub async fn list_sessions(
+    pool: State<'_, SqlitePool>,
+    workspace_dir: Option<String>,
+) -> Result<Vec<db::SessionSummary>, String> {
+    db::list_sessions(&pool, workspace_dir.as_deref(), MAX_HISTORY)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Reopens a past chat: the agent continues with its full conversation.
+/// Undo history is not restored; it starts empty.
+#[tauri::command]
+pub async fn open_session(
+    app: AppHandle,
+    state: State<'_, AgentState>,
+    pool: State<'_, SqlitePool>,
+    session_id: String,
+) -> Result<OpenedSession, String> {
+    if state.busy.load(Ordering::SeqCst) {
+        return Err("The agent is working. Wait or press Stop first.".into());
+    }
+    let workspace_dir = db::session_workspace(&pool, &session_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("That chat no longer exists.")?;
+    let workspace = PathBuf::from(&workspace_dir)
+        .canonicalize()
+        .map_err(|_| format!("The project folder of this chat is gone: {workspace_dir}"))?;
+
+    let saved: Option<Vec<Message>> = db::load_session_state(&pool, &session_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|json| serde_json::from_str(&json).ok());
+    let mut messages = match saved {
+        Some(m) => m,
+        // Chats from before full conversations were saved: prompts and
+        // replies only.
+        None => db::load_session_messages(&pool, &session_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter_map(|(role, text)| match role.as_str() {
+                "user" => Some(Message::user(text)),
+                "assistant" => Some(Message::assistant(text)),
+                _ => None,
+            })
+            .collect(),
+    };
+    // Always use the current system prompt.
+    messages.retain(|m| m.role != "system");
+    messages.insert(0, Message::system(system_prompt(&workspace)));
+
+    let items = history_items(&messages);
+    *state.conversation.lock().expect("conversation lock") = Conversation {
+        workspace: Some(workspace),
+        session_id: session_id.clone(),
+        messages,
+        checkpoints: Vec::new(),
+    };
+    emit_checkpoints(&app, &state);
+    Ok(OpenedSession {
+        id: session_id,
+        workspace_dir,
+        items,
+    })
+}
+
+/// Deletes a past chat. Deleting the open chat starts a new one.
+#[tauri::command]
+pub async fn delete_session(
+    state: State<'_, AgentState>,
+    pool: State<'_, SqlitePool>,
+    session_id: String,
+) -> Result<(), String> {
+    let is_open = state
+        .conversation
+        .lock()
+        .expect("conversation lock")
+        .session_id
+        == session_id;
+    if is_open {
+        if state.busy.load(Ordering::SeqCst) {
+            return Err("The agent is working in this chat. Wait or press Stop first.".into());
+        }
+        state.new_session(None);
+    }
+    db::delete_session(&pool, &session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Turns a stored conversation into what the chat view shows: prompts,
+/// replies, and one line per tool call. System prompts, tool output and
+/// the agent's own retry prompts are left out.
+fn history_items(messages: &[Message]) -> Vec<HistoryItem> {
+    let failed: std::collections::HashSet<&str> = messages
+        .iter()
+        .filter(|m| {
+            m.role == "tool"
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("Error:"))
+        })
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
+    let mut items = Vec::new();
+    for m in messages {
+        let text = m.content.as_deref().unwrap_or_default().trim();
+        match m.role.as_str() {
+            "user" if !text.is_empty() && !text.ends_with(RETRY_TOOL_CALL) => {
+                items.push(HistoryItem::User { text: text.into() })
+            }
+            "assistant" => {
+                if !text.is_empty() && text != "(tool call)" {
+                    items.push(HistoryItem::Assistant { text: text.into() });
+                }
+                for call in m.tool_calls.iter().flatten() {
+                    items.push(HistoryItem::Tool {
+                        name: call.function.name.clone(),
+                        summary: summarize_call(call),
+                        ok: !failed.contains(call.id.as_str()),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    items
+}
+
 /// Main entry point called by React when the user sends a prompt.
 #[tauri::command]
 pub async fn run_agent_turn(
@@ -204,6 +368,8 @@ pub async fn run_agent_turn(
         c.messages.push(Message::user(&prompt));
         (c.messages.clone(), c.session_id.clone())
     };
+    // Lets the UI highlight this chat in the history list.
+    let _ = app.emit("agent:session", &session_id);
     let _ = db::save_message(
         &pool,
         &session_id,
@@ -215,6 +381,12 @@ pub async fn run_agent_turn(
     .await;
 
     let result = agent_loop(&app, &state, &router, &workspace, &mut messages).await;
+
+    // Saved even when the turn failed, so a reopened chat has everything
+    // the agent had read and done.
+    if let Ok(json) = serde_json::to_string(&messages) {
+        let _ = db::save_session_state(&pool, &session_id, &json, now_ms()).await;
+    }
 
     state
         .conversation
@@ -278,6 +450,22 @@ async fn agent_loop(
             tool_calls: (!calls.is_empty()).then(|| calls.clone()),
             tool_call_id: None,
         });
+        if calls.is_empty() && !completion.tool_errors.is_empty() {
+            // A text-mode model tried to call a tool but wrote it badly:
+            // tell it what went wrong instead of ending the turn.
+            let _ = app.emit("agent:turn_break", ());
+            if let Some(last) = messages.last_mut()
+                && last.content.is_none()
+            {
+                // Some APIs reject empty assistant messages.
+                last.content = Some("(tool call)".into());
+            }
+            messages.push(Message::user(format!(
+                "{}\n{RETRY_TOOL_CALL}",
+                completion.tool_errors.join("\n")
+            )));
+            continue;
+        }
         if calls.is_empty() {
             return Ok(content.unwrap_or_default());
         }
@@ -300,14 +488,17 @@ async fn agent_loop(
                     ok,
                 },
             );
-            messages.push(Message::tool_result(
-                &call.id,
-                truncate(&output, MAX_TOOL_OUTPUT),
-            ));
+            let output = truncate(&output, MAX_TOOL_OUTPUT);
+            let output = if ok && call.function.name == "read_file" {
+                dedupe_read(messages, &summarize_call(call), output)
+            } else {
+                output
+            };
+            messages.push(Message::tool_result(&call.id, output));
         }
     }
     Err(format!(
-        "Stopped after {MAX_STEPS} steps. Send a message to continue."
+        "Stopped after {MAX_STEPS} steps. Click Continue (or send a message) to keep going."
     ))
 }
 
@@ -343,10 +534,41 @@ async fn execute_tool(
                 .map_err(|e| e.to_string())
         }
         "read_file" => {
-            let rel = required("path")?;
-            let line = |name: &str| args.get(name).and_then(Value::as_u64).map(|n| n as usize);
-            fs_tools::read_file(&resolve(rel)?, rel, line("start_line"), line("end_line"))
-                .map_err(|e| e.to_string())
+            let paths = read_file_paths(&args);
+            if paths.len() <= 1 {
+                let rel = paths
+                    .first()
+                    .map(String::as_str)
+                    .ok_or("missing required argument `path`")?;
+                let line = |name: &str| args.get(name).and_then(Value::as_u64).map(|n| n as usize);
+                return fs_tools::read_file(
+                    &resolve(rel)?,
+                    rel,
+                    line("start_line"),
+                    line("end_line"),
+                )
+                .map_err(|e| e.to_string());
+            }
+            // Several files in one step: each still goes through the path guard.
+            let mut out = String::new();
+            for rel in paths.iter().take(MAX_FILES_PER_READ) {
+                let text = resolve(rel).and_then(|p| {
+                    fs_tools::read_file(&p, rel, None, None).map_err(|e| e.to_string())
+                });
+                let body = text.unwrap_or_else(|e| format!("Error: {e}"));
+                out.push_str(&format!(
+                    "=== {rel} ===
+{body}
+
+"
+                ));
+            }
+            if paths.len() > MAX_FILES_PER_READ {
+                out.push_str(&format!(
+                    "Only the first {MAX_FILES_PER_READ} files were read. Ask for the rest in another call."
+                ));
+            }
+            Ok(out)
         }
         "edit_file" => {
             let rel = required("path")?;
@@ -460,35 +682,6 @@ async fn checkpoint(app: &AppHandle, state: &AgentState, workspace: &Path, label
     }
 }
 
-/// Parses tool arguments, repairing common small-model mistakes:
-/// code fences, empty strings, and trailing commas.
-pub fn repair_json(raw: &str) -> Result<Value, String> {
-    let mut text = raw.trim();
-    if let Some(inner) = text
-        .strip_prefix("```json")
-        .or_else(|| text.strip_prefix("```"))
-    {
-        text = inner.trim_end_matches("```").trim();
-    }
-    if text.is_empty() {
-        return Ok(json!({}));
-    }
-    if let Ok(v) = serde_json::from_str::<Value>(text) {
-        // Some models double-encode: "{\"path\": ...}"
-        if let Some(s) = v.as_str()
-            && let Ok(inner) = serde_json::from_str::<Value>(s)
-        {
-            return Ok(inner);
-        }
-        return Ok(v);
-    }
-    let no_trailing_commas = regex::Regex::new(r",\s*([}\]])")
-        .expect("static regex")
-        .replace_all(text, "$1");
-    serde_json::from_str(&no_trailing_commas)
-        .map_err(|e| format!("tool arguments are not valid JSON ({e}). Send a JSON object."))
-}
-
 /// Keeps the conversation small: once over budget, old tool outputs are
 /// replaced with a short note (newest messages are always kept whole).
 fn compact(messages: &mut [Message]) {
@@ -509,6 +702,46 @@ fn compact(messages: &mut [Message]) {
     }
 }
 
+/// Small models often re-read a file they already have, especially after
+/// a model switch. If the exact same output is still in the conversation
+/// (not trimmed by compaction), send a short note instead. A file that
+/// changed produces different output, so it is always sent again.
+fn dedupe_read(messages: &[Message], files: &str, output: String) -> String {
+    let seen = messages
+        .iter()
+        .any(|m| m.role == "tool" && m.content.as_deref() == Some(output.as_str()));
+    if seen {
+        format!(
+            "Already read {files} earlier in this conversation, and it has not changed since. Use that copy instead of reading it again."
+        )
+    } else {
+        output
+    }
+}
+
+/// Files a `read_file` call asks for: `path` if given, then `paths`.
+fn read_file_paths(args: &Value) -> Vec<String> {
+    let mut paths: Vec<String> = args
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|p| !p.trim().is_empty())
+        .map(String::from)
+        .into_iter()
+        .collect();
+    for p in args
+        .get("paths")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if !p.trim().is_empty() && !paths.iter().any(|q| q == p) {
+            paths.push(p.to_string());
+        }
+    }
+    paths
+}
+
 fn summarize_call(call: &ToolCall) -> String {
     let args = repair_json(&call.function.arguments).unwrap_or_default();
     let pick = |k: &str| {
@@ -519,6 +752,7 @@ fn summarize_call(call: &ToolCall) -> String {
     };
     match call.function.name.as_str() {
         "search" => format!("\"{}\"", pick("pattern")),
+        "read_file" => read_file_paths(&args).join(", "),
         "run_command" => pick("command"),
         "list_files" => {
             let p = pick("path");
@@ -567,6 +801,7 @@ fn system_prompt(workspace: &Path) -> String {
          Tools: list_files, search, read_file, edit_file, run_command.\n\
          Rules:\n\
          - Find code with search, then read_file the part you will change before editing it.\n\
+         - To read several related files, pass them together in one read_file call (`paths`).\n\
          - edit_file replaces one exact block. `search` must be copied exactly from the file, \
          including indentation, and must match only one place. Keep it short: the lines that \
          change plus one or two lines of context. To create a file, use an empty `search`.\n\
@@ -609,13 +844,18 @@ fn tool_definitions() -> Value {
         ),
         tool(
             "read_file",
-            "Read a file with line numbers (max 400 lines per call).",
+            "Read files with line numbers (max 400 lines each). Use `path` for one file,              or `paths` to read up to 5 related files in one call.",
             json!({
-                "path": { "type": "string" },
-                "start_line": { "type": "integer" },
-                "end_line": { "type": "integer" }
+                "path": { "type": "string", "description": "One file to read." },
+                "paths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Up to 5 files to read at once (whole files)."
+                },
+                "start_line": { "type": "integer", "description": "With `path` only." },
+                "end_line": { "type": "integer", "description": "With `path` only." }
             }),
-            &["path"],
+            &[],
         ),
         tool(
             "edit_file",
@@ -641,21 +881,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repairs_common_json_mistakes() {
-        assert_eq!(repair_json("").unwrap(), json!({}));
+    fn history_shows_prompts_replies_and_tool_lines() {
+        let call = |id: &str, args: &str| ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: crate::llm::FunctionCall {
+                name: "read_file".into(),
+                arguments: args.into(),
+            },
+        };
+        let messages = vec![
+            Message::system("prompt"),
+            Message::user("Fix main"),
+            Message {
+                role: "assistant".into(),
+                content: Some("(tool call)".into()),
+                tool_calls: Some(vec![
+                    call("c1", r#"{"path":"a.rs"}"#),
+                    call("c2", r#"{"path":"b.rs"}"#),
+                ]),
+                tool_call_id: None,
+            },
+            Message::tool_result("c1", "1: fn main() {}"),
+            Message::tool_result("c2", "Error: file not found"),
+            Message::user(format!("Could not read this tool call.\n{RETRY_TOOL_CALL}")),
+            Message::assistant("Fixed it."),
+        ];
         assert_eq!(
-            repair_json(r#"{"path": "a.rs",}"#).unwrap(),
-            json!({"path": "a.rs"})
+            history_items(&messages),
+            [
+                HistoryItem::User {
+                    text: "Fix main".into()
+                },
+                HistoryItem::Tool {
+                    name: "read_file".into(),
+                    summary: "a.rs".into(),
+                    ok: true
+                },
+                HistoryItem::Tool {
+                    name: "read_file".into(),
+                    summary: "b.rs".into(),
+                    ok: false
+                },
+                HistoryItem::Assistant {
+                    text: "Fixed it.".into()
+                },
+            ]
         );
+    }
+
+    #[test]
+    fn repeated_identical_read_becomes_a_note() {
+        let history = vec![Message::tool_result("c1", "1: fn main() {}")];
+        let again = dedupe_read(&history, "main.rs", "1: fn main() {}".into());
+        assert!(again.starts_with("Already read main.rs"), "{again}");
+        let changed = dedupe_read(&history, "main.rs", "1: fn main() { run(); }".into());
+        assert_eq!(changed, "1: fn main() { run(); }");
+    }
+
+    #[test]
+    fn read_file_paths_merges_path_and_paths() {
+        assert_eq!(read_file_paths(&json!({"path": "a.rs"})), ["a.rs"]);
         assert_eq!(
-            repair_json("```json\n{\"path\": \"a.rs\"}\n```").unwrap(),
-            json!({"path": "a.rs"})
+            read_file_paths(&json!({"path": "a.rs", "paths": ["b.rs", "a.rs", " ", "c.rs"]})),
+            ["a.rs", "b.rs", "c.rs"]
         );
-        assert_eq!(
-            repair_json(r#""{\"path\": \"a.rs\"}""#).unwrap(),
-            json!({"path": "a.rs"})
-        );
-        assert!(repair_json("not json").is_err());
+        assert!(read_file_paths(&json!({})).is_empty());
     }
 
     #[test]

@@ -6,7 +6,7 @@ import { HistoryPanel } from "./components/HistoryPanel";
 import { ModelPanel } from "./components/ModelPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { useAgent } from "./hooks/useAgent";
-import { api, type ModelStatus, type Settings } from "./lib/api";
+import { api, type ModelPrefs, type ModelStatus, type Settings } from "./lib/api";
 
 const WORKSPACE_KEY = "workspace";
 const SHOW_HISTORY_KEY = "history.visible";
@@ -55,6 +55,14 @@ function App() {
     if (dir && dir !== workspace) {
       localStorage.setItem(WORKSPACE_KEY, dir);
       setWorkspace(dir);
+    }
+  };
+
+  const savePrefs = async (prefs: ModelPrefs) => {
+    try {
+      setModels(await api.setModelPrefs(prefs));
+    } catch (e) {
+      console.error(e);
     }
   };
 
@@ -146,7 +154,7 @@ function App() {
           onCancel={agent.cancel}
           onResolve={agent.resolveApproval}
         />
-        <ModelPanel models={models} refreshing={refreshing} onRefresh={refresh} />
+        <ModelPanel models={models} refreshing={refreshing} onRefresh={refresh} onPrefs={savePrefs} />
       </div>
 
       {showSettings && settings && (

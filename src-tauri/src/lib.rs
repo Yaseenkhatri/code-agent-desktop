@@ -6,7 +6,7 @@ pub mod mcp;
 pub mod secrets;
 pub mod tools;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -22,6 +22,15 @@ pub fn run() {
                 tauri::async_runtime::block_on(llm::router::ModelRouter::load(pool.clone()))?;
             app.manage(pool);
             app.manage(router);
+            // Rebuild the model list in the background so the saved one is
+            // never stale (new or removed free models, changed rules).
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let router = handle.state::<llm::router::ModelRouter>();
+                if router.refresh_models().await.is_ok() {
+                    let _ = handle.emit("usage:updated", ());
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

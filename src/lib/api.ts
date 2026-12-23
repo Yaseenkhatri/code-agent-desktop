@@ -47,6 +47,8 @@ export interface ModelStatus {
   disabled: boolean;
   /** Pinned by the user: always tried first. */
   pinned: boolean;
+  /** The whole provider is turned off. */
+  provider_disabled: boolean;
   cooldown_until: number | null;
   reason: string | null;
   active: boolean;
@@ -63,6 +65,10 @@ export interface ModelPrefs {
   order: string[];
   disabled: string[];
   pinned: string | null;
+  /** Preferred provider order; unlisted providers follow in the default order. */
+  provider_order: ProviderId[];
+  /** Providers turned off as a whole. */
+  disabled_providers: ProviderId[];
 }
 
 export interface ApprovalRequest {

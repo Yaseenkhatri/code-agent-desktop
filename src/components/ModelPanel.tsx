@@ -7,6 +7,8 @@ interface Props {
   onRefresh: () => void;
   /** Saves the user's choices; the list comes back in the new order. */
   onPrefs: (prefs: ModelPrefs) => Promise<void>;
+  /** Names of custom providers, shown instead of "Custom 1". */
+  labels?: Partial<Record<ProviderId, string>>;
 }
 
 const STATE_STYLE: Record<ModelStatus["state"], { dot: string; label: string }> = {
@@ -84,7 +86,7 @@ function RowButton({
   );
 }
 
-export function ModelPanel({ models, refreshing, onRefresh, onPrefs }: Props) {
+export function ModelPanel({ models, refreshing, onRefresh, onPrefs, labels = {} }: Props) {
   const now = useNow();
   const [prefs, setPrefs] = useState<ModelPrefs>(NO_PREFS);
   const [saving, setSaving] = useState(false);
@@ -226,7 +228,7 @@ export function ModelPanel({ models, refreshing, onRefresh, onPrefs }: Props) {
                   title={providerOff ? "Let the agent use this provider" : "Never use this provider's models"}
                 />
                 <span className={`text-xs font-medium ${providerOff ? "text-zinc-500" : "text-zinc-200"}`}>
-                  {PROVIDER_LABELS[p]}
+                  {labels[p] ?? PROVIDER_LABELS[p]}
                 </span>
                 {PAID_PROVIDERS.includes(p) && (
                   <span

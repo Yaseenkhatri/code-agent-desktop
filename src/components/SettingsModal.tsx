@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { CustomProviders } from "./CustomProviders";
 import { api, PROVIDER_KEY_URLS, PROVIDER_LABELS, type ProviderId, type Settings } from "../lib/api";
 
 interface Props {
@@ -88,7 +89,7 @@ export function SettingsModal({ settings, onClose, onChanged }: Props) {
   return (
     <div className="fixed inset-0 z-10 flex items-center justify-center bg-black/60" onClick={onClose}>
       <div
-        className="w-[520px] max-w-[95vw] rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl"
+        className="max-h-[90vh] w-[520px] max-w-[95vw] overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
@@ -173,6 +174,8 @@ export function SettingsModal({ settings, onClose, onChanged }: Props) {
             {message.text}
           </div>
         )}
+
+        <CustomProviders onChanged={onChanged} />
 
         <h3 className="mb-2 mt-5 text-sm font-medium text-zinc-300">Paid models</h3>
         <label className="flex cursor-pointer items-start gap-2 text-xs text-zinc-400">

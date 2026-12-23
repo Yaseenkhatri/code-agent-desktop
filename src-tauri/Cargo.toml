@@ -44,9 +44,12 @@ debug = "line-tables-only"
 debug = false
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+# Thin LTO with default codegen units: fat LTO with one codegen unit made
+# the universal macOS build (compiled twice) starve GitHub's Intel runner,
+# which dropped the job after 65 minutes. Thin LTO is much faster and lighter
+# for a slightly larger binary.
 [profile.release]
-codegen-units = 1
-lto = true
+lto = "thin"
 opt-level = 3
 panic = "abort"
 strip = true

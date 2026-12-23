@@ -23,9 +23,9 @@ use crate::secrets::KeyStore;
 
 /// Tokens reserved for the model's reply when checking context fit.
 const OUTPUT_RESERVE: u64 = 2048;
-/// Most models each provider contributes, so one provider with many free
-/// models (Groq) can't push the others (the fallback) out of the chain.
-const MAX_PER_PROVIDER: usize = 8;
+/// Safety limit on models per provider. Every free model is listed; the
+/// panel groups them by provider, so no provider can push another out.
+const MAX_PER_PROVIDER: usize = 100;
 
 /// Events the router reports while serving one request.
 #[derive(Debug, Clone)]
@@ -88,6 +88,11 @@ pub struct ModelPrefs {
     pub disabled: Vec<String>,
     /// Always tried before every other model.
     pub pinned: Option<String>,
+    /// Preferred provider order; providers not listed follow in the
+    /// default order (Groq, OpenRouter, Ollama).
+    pub provider_order: Vec<Provider>,
+    /// Providers turned off as a whole: none of their models are picked.
+    pub disabled_providers: Vec<Provider>,
 }
 
 impl ModelPrefs {
@@ -97,6 +102,10 @@ impl ModelPrefs {
         self.order.retain(|k| seen.insert(k.clone()));
         let mut seen = HashSet::new();
         self.disabled.retain(|k| seen.insert(k.clone()));
+        let mut seen = HashSet::new();
+        self.provider_order.retain(|p| seen.insert(*p));
+        let mut seen = HashSet::new();
+        self.disabled_providers.retain(|p| seen.insert(*p));
         if let Some(p) = &self.pinned {
             self.disabled.retain(|k| k != p);
         }
@@ -104,14 +113,23 @@ impl ModelPrefs {
     }
 }
 
-/// The chain in the order the user chose: the pinned model, then the
-/// models they placed, then the rest in default order (stable sort).
+/// The chain in the order the user chose: the pinned model, then each
+/// provider in the user's provider order, and within a provider the models
+/// they placed, then the rest in default order (stable sort).
 pub fn apply_prefs(chain: &[ModelCandidate], prefs: &ModelPrefs) -> Vec<ModelCandidate> {
+    let provider_rank = |p: Provider| {
+        prefs
+            .provider_order
+            .iter()
+            .position(|q| *q == p)
+            .unwrap_or(Provider::ALL.len() + providers::default_rank(p))
+    };
     let mut ordered = chain.to_vec();
     ordered.sort_by_key(|c| {
         let key = c.key();
         (
             prefs.pinned.as_deref() != Some(key.as_str()),
+            provider_rank(c.provider),
             prefs
                 .order
                 .iter()
@@ -137,6 +155,8 @@ pub struct ModelStatus {
     pub disabled: bool,
     /// Pinned by the user: always tried first.
     pub pinned: bool,
+    /// The whole provider is turned off.
+    pub provider_disabled: bool,
     pub cooldown_until: Option<i64>,
     pub reason: Option<String>,
     pub active: bool,
@@ -272,7 +292,7 @@ impl ModelRouter {
         now: i64,
     ) -> Result<ModelCandidate, String> {
         let chain = self.chain();
-        let disabled = self.prefs().disabled;
+        let prefs = self.prefs();
         if chain.is_empty() {
             return Err(
                 "No models configured. Add an API key in Settings, then refresh models.".into(),
@@ -286,7 +306,7 @@ impl ModelRouter {
 
         for c in chain.iter() {
             let key = c.key();
-            if disabled.contains(&key) {
+            if prefs.disabled.contains(&key) || prefs.disabled_providers.contains(&c.provider) {
                 turned_off += 1;
                 continue;
             }
@@ -534,8 +554,9 @@ impl ModelRouter {
                 let key = c.key();
                 let limit = limits.get(&key).cloned().unwrap_or_default();
                 let cooling = limit.cooldown_until.filter(|&u| u > now);
+                let provider_disabled = prefs.disabled_providers.contains(&c.provider);
                 let disabled = prefs.disabled.contains(&key);
-                let state = if disabled {
+                let state = if disabled || provider_disabled {
                     "disabled"
                 } else if !self.keys.has_key(c.provider) {
                     "no_key"
@@ -556,6 +577,7 @@ impl ModelRouter {
                     state,
                     disabled,
                     pinned: prefs.pinned.as_deref() == Some(key.as_str()),
+                    provider_disabled,
                     cooldown_until: cooling,
                     reason: if state == "ready" { None } else { limit.reason },
                     requests_today: u.requests,
@@ -705,8 +727,8 @@ mod tests {
         let chain = vec![local("a", 1), local("b", 1), local("c", 1), local("d", 1)];
         let prefs = ModelPrefs {
             order: vec!["ollama/c".into(), "ollama/gone".into(), "ollama/b".into()],
-            disabled: vec![],
             pinned: Some("ollama/d".into()),
+            ..ModelPrefs::default()
         };
         let order: Vec<String> = apply_prefs(&chain, &prefs)
             .into_iter()
@@ -722,6 +744,7 @@ mod tests {
             order: vec!["x".into(), "x".into()],
             disabled: vec!["x".into(), "y".into()],
             pinned: Some("x".into()),
+            ..ModelPrefs::default()
         }
         .normalized();
         assert_eq!(p.order, ["x"]);
@@ -739,7 +762,7 @@ mod tests {
         r.set_prefs(ModelPrefs {
             order: vec!["ollama/c".into()],
             disabled: vec!["ollama/a".into()],
-            pinned: None,
+            ..ModelPrefs::default()
         })
         .await
         .unwrap();
@@ -762,6 +785,49 @@ mod tests {
         .unwrap();
         let err = r.pick(1000, &HashSet::new(), 0).unwrap_err();
         assert!(err.contains("Every model is turned off"), "{err}");
+    }
+
+    #[test]
+    fn provider_order_groups_models_and_keeps_pin_first() {
+        let m = |provider, model: &str| ModelCandidate {
+            provider,
+            model: model.into(),
+            context_window: 32_000,
+            supports_tools: true,
+        };
+        let chain = vec![
+            m(Provider::Groq, "g1"),
+            m(Provider::Groq, "g2"),
+            m(Provider::OpenRouter, "r1"),
+            m(Provider::Ollama, "o1"),
+        ];
+        let prefs = ModelPrefs {
+            provider_order: vec![Provider::OpenRouter],
+            order: vec!["groq/g2".into()],
+            pinned: Some("ollama/o1".into()),
+            ..ModelPrefs::default()
+        };
+        let order: Vec<String> = apply_prefs(&chain, &prefs)
+            .into_iter()
+            .map(|c| c.model)
+            .collect();
+        assert_eq!(order, ["o1", "r1", "g2", "g1",]);
+    }
+
+    #[tokio::test]
+    async fn disabled_provider_is_never_picked() {
+        let r = router_with(vec![local("a", 32_000)]).await;
+        r.set_prefs(ModelPrefs {
+            disabled_providers: vec![Provider::Ollama],
+            ..ModelPrefs::default()
+        })
+        .await
+        .unwrap();
+        let err = r.pick(1000, &HashSet::new(), 0).unwrap_err();
+        assert!(err.contains("Every model is turned off"), "{err}");
+        let status = r.status().await;
+        assert!(status[0].provider_disabled);
+        assert_eq!(status[0].state, "disabled");
     }
 
     async fn router_with(chain: Vec<ModelCandidate>) -> ModelRouter {

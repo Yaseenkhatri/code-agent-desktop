@@ -76,9 +76,6 @@ impl ModelCandidate {
     }
 }
 
-/// Free models without native tool support are used in text mode (see
-/// `llm/text_tools.rs`); this many at most join the chain.
-const MAX_TEXT_MODE_MODELS: usize = 5;
 /// Smallest context a text-mode model needs to fit the tool instructions
 /// plus a useful amount of code.
 const MIN_TEXT_MODE_CONTEXT: u64 = 16_000;
@@ -166,12 +163,6 @@ pub fn parse_models(provider: Provider, body: &Value) -> Vec<ModelCandidate> {
                     std::cmp::Reverse(m.supports_tools),
                     std::cmp::Reverse(m.context_window),
                 )
-            });
-            // Text-mode models are a fallback: keep a few, not the whole list.
-            let mut text_mode = 0;
-            models.retain(|m| {
-                text_mode += usize::from(!m.supports_tools);
-                m.supports_tools || text_mode <= MAX_TEXT_MODE_MODELS
             });
             models
         }
@@ -322,19 +313,24 @@ pub async fn identify_key(http: &reqwest::Client, key: &str) -> Result<Provider,
     Err("No supported provider accepted this key. Supported: Groq, OpenRouter, OpenAI.".into())
 }
 
+/// Default provider order: Groq (fast, generous free tier), OpenRouter,
+/// local Ollama, then paid OpenAI.
+pub fn default_rank(p: Provider) -> usize {
+    match p {
+        Provider::Groq => 0,
+        Provider::OpenRouter => 1,
+        Provider::Ollama => 2,
+        Provider::OpenAI => 3,
+    }
+}
+
 /// Default chain order: Groq (fast, generous free tier), then OpenRouter free
 /// models (largest context first), then local Ollama.
 pub fn build_chain(
     mut discovered: Vec<ModelCandidate>,
     per_provider: usize,
 ) -> Vec<ModelCandidate> {
-    let rank = |p: Provider| match p {
-        Provider::Groq => 0,
-        Provider::OpenRouter => 1,
-        Provider::Ollama => 2,
-        Provider::OpenAI => 3,
-    };
-    discovered.sort_by_key(|c| rank(c.provider)); // stable: keeps per-provider order
+    discovered.sort_by_key(|c| default_rank(c.provider)); // stable: keeps per-provider order
     let mut taken: std::collections::HashMap<Provider, usize> = std::collections::HashMap::new();
     discovered.retain(|c| {
         let n = taken.entry(c.provider).or_default();
@@ -403,20 +399,6 @@ mod tests {
         assert!(!is_openrouter_free(&variable));
         assert!(is_openrouter_free(&json!({"id": "c:free"})));
         assert!(!is_openrouter_free(&json!({"id": "d/paid"})));
-    }
-
-    #[test]
-    fn openrouter_caps_text_mode_models() {
-        let data: Vec<Value> = (0..8)
-            .map(|i| {
-                json!({"id": format!("m{i}:free"), "context_length": 32000 + i,
-                       "supported_parameters": [], "pricing": {"prompt": "0", "completion": "0"}})
-            })
-            .collect();
-        let models = parse_models(Provider::OpenRouter, &json!({ "data": data }));
-        assert_eq!(models.len(), MAX_TEXT_MODE_MODELS);
-        assert!(models.iter().all(|m| !m.supports_tools));
-        assert_eq!(models[0].model, "m7:free");
     }
 
     #[test]

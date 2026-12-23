@@ -140,12 +140,12 @@ cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 
 **Building the chain** (`refresh_models`, runs when a key is saved or Refresh is clicked):
 - Groq: every chat model from `GET /models` (speech, embedding and guard models are filtered out).
-- OpenRouter: models that are free: **every** listed price is zero (tokens, per-request, image and other fees), or, with no price list, the id ends in `:free`. Those with native tool support come first, largest context first; then up to 5 without it (16k context or more), which run in **text mode**.
+- OpenRouter: models that are free: **every** listed price is zero (tokens, per-request, image and other fees), or, with no price list, the id ends in `:free`. Those with native tool support come first, largest context first; then those without it (16k context or more), which run in **text mode**.
 - Ollama: local models from `http://localhost:11434/api/tags`, if Ollama is running. Tool support is checked per model with `/api/show` (`capabilities`); models without it, or on older Ollama versions, run in text mode.
 - OpenAI is paid and is never added automatically.
-- Order: Groq → OpenRouter → Ollama, at most 8 models from each provider, so one provider can't push the others (the fallback) out of the chain. Model names are never hardcoded; they change too often.
+- Order: Groq → OpenRouter → Ollama by default. **Every** free model is listed (safety limit 100 per provider); the model panel groups them by provider. The list is rebuilt in the background at every app start. Model names are never hardcoded; they change too often.
 
-**Your choices** (hover a model in the panel: ↑ ↓, Pin, Turn off; **Reset order** undoes them all. `ModelPrefs`, saved in the `model_prefs` setting): a **pinned** model is tried first, then models in **your order**, then the rest in default order (newly discovered models land there). Models you turn **off** are never picked.
+**Your choices** (model panel: a checkbox and ↑ ↓ per provider; open a provider for ↑ ↓, Pin and Turn off per model; **Reset** undoes them all. `ModelPrefs`, saved in the `model_prefs` setting): a **pinned** model is tried first, then providers in **your provider order**, and inside each provider its models in **your order**, then the rest in default order (newly discovered models land there). Models and providers you turn **off** are never picked.
 
 **Picking a model** for each request: the first model in that order that
 1. is not turned off,

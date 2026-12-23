@@ -142,7 +142,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 - Groq: every chat model from `GET /models` (speech, embedding and guard models are filtered out).
 - OpenRouter: models that are free: **every** listed price is zero (tokens, per-request, image and other fees), or, with no price list, the id ends in `:free`. Those with native tool support come first, largest context first; then those without it (16k context or more), which run in **text mode**.
 - Ollama: local models from `http://localhost:11434/api/tags`, if Ollama is running. Tool support is checked per model with `/api/show` (`capabilities`); models without it, or on older Ollama versions, run in text mode.
-- OpenAI is paid and is never added automatically.
+- OpenAI is paid: its chat models are listed only when **Settings → Allow paid models** is on (`allow_paid_models` setting, off by default), and go after every free model. With it off, `pick` never uses a paid model, even from an old saved list.
 - Order: Groq → OpenRouter → Ollama by default. **Every** free model is listed (safety limit 100 per provider); the model panel groups them by provider. The list is rebuilt in the background at every app start. Model names are never hardcoded; they change too often.
 
 **Your choices** (model panel: a checkbox and ↑ ↓ per provider; open a provider for ↑ ↓, Pin and Turn off per model; **Reset** undoes them all. `ModelPrefs`, saved in the `model_prefs` setting): a **pinned** model is tried first, then providers in **your provider order**, and inside each provider its models in **your order**, then the rest in default order (newly discovered models land there). Models and providers you turn **off** are never picked.

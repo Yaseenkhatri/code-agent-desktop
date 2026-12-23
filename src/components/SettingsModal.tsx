@@ -29,7 +29,10 @@ export function SettingsModal({ settings, onClose, onChanged }: Props) {
       setDraft("");
       const label = PROVIDER_LABELS[r.provider];
       const what = r.replaced ? `Replaced your ${label} key.` : `Added a ${label} key.`;
-      const paid = r.provider === "openai" ? " OpenAI is paid, so it is not used automatically." : "";
+      const paid =
+        r.provider === "openai" && !settings.allow_paid_models
+          ? " OpenAI is paid: it is used only if you allow paid models below."
+          : "";
       setMessage({ text: what + paid + describe(r.refresh.chain.length, r.refresh.errors), error: r.refresh.errors.length > 0 });
       onChanged();
       // Close once the confirmation has been read; errors stay open.
@@ -47,6 +50,28 @@ export function SettingsModal({ settings, onClose, onChanged }: Props) {
     try {
       const r = await api.removeApiKey(provider);
       setMessage({ text: `Removed your ${PROVIDER_LABELS[provider]} key.` + describe(r.chain.length, r.errors), error: false });
+      onChanged();
+    } catch (e) {
+      setMessage({ text: String(e), error: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const togglePaid = async (enabled: boolean) => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const r = await api.setAllowPaidModels(enabled);
+      const paidCount = r.chain.filter((m) => m.provider === "openai").length;
+      setMessage({
+        text: enabled
+          ? paidCount
+            ? `Paid models allowed: ${paidCount} OpenAI models added after the free ones.`
+            : "Paid models allowed. Add an OpenAI key to use them."
+          : "Paid models turned off. Only free models will be used.",
+        error: r.errors.length > 0,
+      });
       onChanged();
     } catch (e) {
       setMessage({ text: String(e), error: true });
@@ -111,7 +136,9 @@ export function SettingsModal({ settings, onClose, onChanged }: Props) {
                   {p.free ? (
                     <span className="ml-2 text-emerald-400">free tier</span>
                   ) : (
-                    <span className="ml-2 text-amber-400">paid, not used automatically</span>
+                    <span className="ml-2 text-amber-400">
+                      paid · {settings.allow_paid_models ? "allowed" : "not used"}
+                    </span>
                   )}
                 </span>
                 <button
@@ -146,6 +173,22 @@ export function SettingsModal({ settings, onClose, onChanged }: Props) {
             {message.text}
           </div>
         )}
+
+        <h3 className="mb-2 mt-5 text-sm font-medium text-zinc-300">Paid models</h3>
+        <label className="flex cursor-pointer items-start gap-2 text-xs text-zinc-400">
+          <input
+            type="checkbox"
+            checked={settings.allow_paid_models}
+            disabled={busy}
+            onChange={(e) => togglePaid(e.target.checked)}
+            className="mt-0.5"
+          />
+          <span>
+            Allow paid models (OpenAI). <span className="text-amber-400">Requests cost money on your OpenAI account.</span>{" "}
+            They are tried only after every free model, unless you move OpenAI up in the model panel. Set a spending
+            limit on your OpenAI account to be safe.
+          </span>
+        </label>
 
         <h3 className="mb-2 mt-5 text-sm font-medium text-zinc-300">Approvals</h3>
         <label className="flex cursor-pointer items-start gap-2 text-xs text-zinc-400">

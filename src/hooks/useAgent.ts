@@ -1,7 +1,7 @@
 // Chat state driven by the Rust agent's events (agent:* in src-tauri/src/agent.rs).
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, type ApprovalRequest } from "../lib/api";
+import { api, type ApprovalRequest, type HistoryItem } from "../lib/api";
 
 export type ChatItem =
   | { kind: "user"; text: string }
@@ -13,6 +13,11 @@ export type ChatItem =
 
 /** Start of the agent's error when one message used up its tool steps (agent.rs MAX_STEPS). */
 const STEP_LIMIT_PREFIX = "Stopped after";
+
+/** Turns a reopened chat's saved entries into chat view items. */
+function fromHistory(items: HistoryItem[]): ChatItem[] {
+  return items.map((h) => (h.kind === "assistant" ? { ...h, open: false } : h));
+}
 
 /** Closes the streaming assistant bubble, if one is open. */
 function closeOpen(items: ChatItem[]): ChatItem[] {
@@ -29,9 +34,15 @@ export function useAgent(workspace: string | null) {
   const [status, setStatus] = useState("");
   const [currentModel, setCurrentModel] = useState<string | null>(null);
   const [checkpoints, setCheckpoints] = useState(0);
+  /** The open chat's id, once it has one (set by agent:session or reopening). */
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  /** Bumped when the chat list may have changed, so the history panel reloads. */
+  const [historyVersion, setHistoryVersion] = useState(0);
+  const bumpHistory = useCallback(() => setHistoryVersion((v) => v + 1), []);
 
   useEffect(() => {
     const subscriptions = [
+      listen<string>("agent:session", ({ payload }) => setSessionId(payload)),
       listen<string>("agent:token", ({ payload }) =>
         setItems((prev) => {
           const last = prev[prev.length - 1];
@@ -88,9 +99,10 @@ export function useAgent(workspace: string | null) {
         setItems(closeOpen);
         setBusy(false);
         setStatus("");
+        bumpHistory();
       }
     },
-    [workspace, busy],
+    [workspace, busy, bumpHistory],
   );
 
   const resolveApproval = useCallback(async (approvalId: string, approved: boolean) => {
@@ -121,7 +133,41 @@ export function useAgent(workspace: string | null) {
     await api.newSession();
     setItems([]);
     setCheckpoints(0);
+    setSessionId(null);
   }, []);
+
+  /** Reopens a past chat. Returns its project folder, which becomes the workspace. */
+  const openChat = useCallback(async (id: string): Promise<string | null> => {
+    try {
+      const opened = await api.openSession(id);
+      setItems(fromHistory(opened.items));
+      setCheckpoints(0);
+      setSessionId(opened.id);
+      setStatus("");
+      return opened.workspace_dir;
+    } catch (e) {
+      notice(String(e), "error");
+      return null;
+    }
+  }, []);
+
+  const deleteChat = useCallback(
+    async (id: string) => {
+      try {
+        await api.deleteSession(id);
+        if (id === sessionId) {
+          setItems([]);
+          setCheckpoints(0);
+          setSessionId(null);
+        }
+      } catch (e) {
+        notice(String(e), "error");
+      } finally {
+        bumpHistory();
+      }
+    },
+    [sessionId, bumpHistory],
+  );
 
   return {
     items,
@@ -134,5 +180,9 @@ export function useAgent(workspace: string | null) {
     resolveApproval,
     undo,
     newChat,
+    sessionId,
+    historyVersion,
+    openChat,
+    deleteChat,
   };
 }

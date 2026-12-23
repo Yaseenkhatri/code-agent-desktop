@@ -24,7 +24,7 @@ code-agent-desktop/
 │   ├── App.tsx                      # Layout: header, chat, model panel
 │   ├── lib/api.ts                   # Typed wrappers for every Tauri command
 │   ├── hooks/useAgent.ts            # Chat state from agent:* events
-│   └── components/                  # ChatView, ApprovalCard (diff), ModelPanel (usage), SettingsModal (keys)
+│   └── components/                  # ChatView, ApprovalCard (diff), HistoryPanel (past chats), ModelPanel (usage), SettingsModal (keys)
 └── src-tauri/src/
     ├── lib.rs                       # Tauri builder, state, invoke_handler
     ├── agent.rs                     # Agent loop, tools schema, approvals, context compaction
@@ -47,7 +47,7 @@ code-agent-desktop/
 ```
 
 ### Events (Rust → UI)
-`agent:token`, `agent:discard` (drop partial text after a model switch), `agent:turn_break`, `agent:model`, `agent:tool`, `agent:approval_required`, `agent:status`, `agent:checkpoints`, `usage:updated`.
+`agent:session` (id of the chat a turn runs in), `agent:token`, `agent:discard` (drop partial text after a model switch), `agent:turn_break`, `agent:model`, `agent:tool`, `agent:approval_required`, `agent:status`, `agent:checkpoints`, `usage:updated`.
 
 ---
 

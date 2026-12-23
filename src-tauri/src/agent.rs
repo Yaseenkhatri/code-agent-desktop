@@ -368,6 +368,8 @@ pub async fn run_agent_turn(
         c.messages.push(Message::user(&prompt));
         (c.messages.clone(), c.session_id.clone())
     };
+    // Lets the UI highlight this chat in the history list.
+    let _ = app.emit("agent:session", &session_id);
     let _ = db::save_message(
         &pool,
         &session_id,

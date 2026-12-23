@@ -181,6 +181,8 @@ pub struct ModelRouter {
     /// Default order from discovery; `chain()` applies the user's prefs.
     chain: RwLock<Vec<ModelCandidate>>,
     prefs: RwLock<ModelPrefs>,
+    /// Off by default: paid providers (OpenAI) are neither listed nor used.
+    allow_paid: std::sync::atomic::AtomicBool,
     limits: Mutex<HashMap<String, LimitState>>,
     auth_failed: Mutex<HashSet<Provider>>,
     active: Mutex<Option<String>>,
@@ -196,6 +198,10 @@ impl ModelRouter {
             .await?
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
+        let allow_paid = db::get_setting(&pool, "allow_paid_models")
+            .await?
+            .as_deref()
+            == Some("true");
         let prefs: ModelPrefs = db::get_setting(&pool, "model_prefs")
             .await?
             .and_then(|json| serde_json::from_str(&json).ok())
@@ -219,6 +225,7 @@ impl ModelRouter {
             keys: KeyStore::default(),
             chain: RwLock::new(chain),
             prefs: RwLock::new(prefs),
+            allow_paid: std::sync::atomic::AtomicBool::new(allow_paid),
             limits: Mutex::new(limits),
             auth_failed: Mutex::new(HashSet::new()),
             active: Mutex::new(None),
@@ -233,6 +240,25 @@ impl ModelRouter {
     pub fn chain(&self) -> Vec<ModelCandidate> {
         let base = self.chain.read().expect("chain lock");
         apply_prefs(&base, &self.prefs.read().expect("prefs lock"))
+    }
+
+    pub fn allow_paid(&self) -> bool {
+        self.allow_paid.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Turns paid models on or off, then rebuilds the model list so they
+    /// appear or disappear.
+    pub async fn set_allow_paid(&self, enabled: bool) -> Result<RefreshResult, String> {
+        db::set_setting(
+            &self.pool,
+            "allow_paid_models",
+            if enabled { "true" } else { "false" },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        self.allow_paid
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        self.refresh_models().await
     }
 
     pub fn prefs(&self) -> ModelPrefs {
@@ -265,7 +291,8 @@ impl ModelRouter {
         let mut errors = Vec::new();
         for provider in Provider::ALL {
             let key = self.keys.get(provider);
-            if provider.needs_key() && key.is_none() {
+            if (provider.needs_key() && key.is_none()) || (provider.is_paid() && !self.allow_paid())
+            {
                 continue;
             }
             match providers::discover(&self.http, provider, key.as_deref()).await {
@@ -306,6 +333,10 @@ impl ModelRouter {
 
         for c in chain.iter() {
             let key = c.key();
+            // A paid model never runs unless allowed, even from a stale list.
+            if c.provider.is_paid() && !self.allow_paid() {
+                continue;
+            }
             if prefs.disabled.contains(&key) || prefs.disabled_providers.contains(&c.provider) {
                 turned_off += 1;
                 continue;
@@ -828,6 +859,20 @@ mod tests {
         let status = r.status().await;
         assert!(status[0].provider_disabled);
         assert_eq!(status[0].state, "disabled");
+    }
+
+    #[tokio::test]
+    async fn paid_models_never_run_unless_allowed() {
+        let paid = ModelCandidate {
+            provider: Provider::OpenAI,
+            model: "gpt-next".into(),
+            context_window: 128_000,
+            supports_tools: true,
+        };
+        // A stale list holds a paid model ahead of a free one.
+        let r = router_with(vec![paid, local("free", 32_000)]).await;
+        assert!(!r.allow_paid());
+        assert_eq!(r.pick(1000, &HashSet::new(), 0).unwrap().model, "free");
     }
 
     async fn router_with(chain: Vec<ModelCandidate>) -> ModelRouter {

@@ -50,6 +50,7 @@ pub fn run() {
             commands::get_model_status,
             commands::get_model_prefs,
             commands::set_model_prefs,
+            commands::set_allow_paid_models,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -21,6 +21,8 @@ pub struct ProviderInfo {
 #[derive(Serialize)]
 pub struct Settings {
     providers: Vec<ProviderInfo>,
+    /// Paid providers (OpenAI) are listed and used only when this is on.
+    allow_paid_models: bool,
     auto_approve_edits: bool,
 }
 
@@ -33,9 +35,10 @@ pub fn get_settings(router: State<'_, ModelRouter>, agent: State<'_, AgentState>
                 id: p.id(),
                 needs_key: p.needs_key(),
                 has_key: p.needs_key() && router.keys.get(p).is_some(),
-                free: p != Provider::OpenAI,
+                free: !p.is_paid(),
             })
             .collect(),
+        allow_paid_models: router.allow_paid(),
         auto_approve_edits: agent.auto_approve_edits.load(Ordering::SeqCst),
     }
 }
@@ -101,4 +104,13 @@ pub async fn set_model_prefs(
 ) -> Result<Vec<ModelStatus>, String> {
     router.set_prefs(prefs).await?;
     Ok(router.status().await)
+}
+
+/// Turns paid models (OpenAI) on or off and rebuilds the model list.
+#[tauri::command]
+pub async fn set_allow_paid_models(
+    enabled: bool,
+    router: State<'_, ModelRouter>,
+) -> Result<RefreshResult, String> {
+    router.set_allow_paid(enabled).await
 }

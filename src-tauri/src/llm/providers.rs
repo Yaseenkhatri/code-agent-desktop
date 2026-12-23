@@ -54,6 +54,11 @@ impl Provider {
         }
     }
 
+    /// Paid providers are used only when the user allows paid models.
+    pub fn is_paid(self) -> bool {
+        self == Provider::OpenAI
+    }
+
     /// Ollama runs locally and needs no key.
     pub fn needs_key(self) -> bool {
         self != Provider::Ollama
@@ -82,7 +87,8 @@ const MIN_TEXT_MODE_CONTEXT: u64 = 16_000;
 
 /// Fetches the free models a provider offers right now. Models without
 /// native tool support are included and marked, to run in text mode.
-/// OpenAI is paid, so it is never added automatically.
+/// OpenAI is paid: the router asks for its models only when the user has
+/// allowed paid models.
 pub async fn discover(
     http: &reqwest::Client,
     provider: Provider,
@@ -90,7 +96,6 @@ pub async fn discover(
 ) -> Result<Vec<ModelCandidate>, String> {
     let url = match provider {
         Provider::Ollama => "http://localhost:11434/api/tags".to_string(),
-        Provider::OpenAI => return Ok(Vec::new()),
         _ => format!("{}/models", provider.base_url()),
     };
     let mut req = http.get(&url);
@@ -196,7 +201,22 @@ pub fn parse_models(provider: Provider, body: &Value) -> Vec<ModelCandidate> {
                 })
             })
             .collect(),
-        Provider::OpenAI => Vec::new(),
+        // OpenAI's list has no context sizes or capabilities, so chat models
+        // are recognised by what they are not.
+        Provider::OpenAI => body["data"]
+            .as_array()
+            .unwrap_or(&empty)
+            .iter()
+            .filter_map(|m| {
+                let id = m["id"].as_str()?;
+                (is_chat_model(id) && is_openai_chat_model(id)).then(|| ModelCandidate {
+                    provider,
+                    model: id.to_string(),
+                    context_window: OPENAI_CONTEXT,
+                    supports_tools: true,
+                })
+            })
+            .collect(),
     }
 }
 
@@ -224,6 +244,31 @@ fn has_tools_param(m: &Value) -> bool {
 }
 
 /// Filters out speech, embedding, moderation and image models.
+/// Context assumed for OpenAI chat models, whose list doesn't report it.
+const OPENAI_CONTEXT: u64 = 128_000;
+
+/// OpenAI also lists image, audio, realtime, search, moderation and old
+/// completion-only models; none of them work as a chat agent.
+fn is_openai_chat_model(id: &str) -> bool {
+    let id = id.to_lowercase();
+    ![
+        "dall-e",
+        "davinci",
+        "babbage",
+        "moderation",
+        "realtime",
+        "audio",
+        "transcribe",
+        "search",
+        "computer-use",
+        "instruct",
+        "codex",
+        "sora",
+    ]
+    .iter()
+    .any(|bad| id.contains(bad))
+}
+
 fn is_chat_model(id: &str) -> bool {
     let id = id.to_lowercase();
     ![
@@ -411,6 +456,20 @@ mod tests {
         ));
         // Older Ollama: no capabilities field, so text mode.
         assert!(!ollama_supports_tools(&json!({"modelfile": "..."})));
+    }
+
+    #[test]
+    fn openai_lists_only_chat_models() {
+        let body = json!({"data": [
+            {"id": "gpt-next"}, {"id": "o-mini"}, {"id": "text-embedding-3-large"},
+            {"id": "whisper-1"}, {"id": "dall-e-3"}, {"id": "gpt-next-realtime-preview"},
+            {"id": "omni-moderation-latest"}, {"id": "gpt-next-audio"}
+        ]});
+        let ids: Vec<String> = parse_models(Provider::OpenAI, &body)
+            .into_iter()
+            .map(|m| m.model)
+            .collect();
+        assert_eq!(ids, ["gpt-next", "o-mini"]);
     }
 
     #[test]

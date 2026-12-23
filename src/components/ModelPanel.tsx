@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, PROVIDER_LABELS, type ModelPrefs, type ModelStatus, type ProviderId } from "../lib/api";
+import { api, PAID_PROVIDERS, PROVIDER_LABELS, type ModelPrefs, type ModelStatus, type ProviderId } from "../lib/api";
 
 interface Props {
   models: ModelStatus[];
@@ -170,7 +170,7 @@ export function ModelPanel({ models, refreshing, onRefresh, onPrefs }: Props) {
     <aside className="flex w-80 shrink-0 flex-col border-l border-zinc-800 bg-zinc-950">
       <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
         <div className="min-w-0">
-          <div className="text-sm font-medium text-zinc-200">Free models</div>
+          <div className="text-sm font-medium text-zinc-200">Models</div>
           <div className="text-xs text-zinc-500">
             {ready}/{usable.length} ready · today {totalRequests} req · {formatTokens(totalTokens)} tokens
           </div>
@@ -228,6 +228,14 @@ export function ModelPanel({ models, refreshing, onRefresh, onPrefs }: Props) {
                 <span className={`text-xs font-medium ${providerOff ? "text-zinc-500" : "text-zinc-200"}`}>
                   {PROVIDER_LABELS[p]}
                 </span>
+                {PAID_PROVIDERS.includes(p) && (
+                  <span
+                    className="shrink-0 rounded bg-amber-900/60 px-1 text-[10px] text-amber-300"
+                    title="These requests cost money on your account"
+                  >
+                    paid
+                  </span>
+                )}
                 <span className="truncate text-[11px] text-zinc-500">
                   {providerOff ? "off" : `${group.length} models · ${groupReady} ready`}
                 </span>

@@ -12,6 +12,8 @@ export interface ProviderInfo {
 
 export interface Settings {
   providers: ProviderInfo[];
+  /** Paid providers (OpenAI) are listed and used only when this is on. */
+  allow_paid_models: boolean;
   auto_approve_edits: boolean;
 }
 
@@ -114,6 +116,7 @@ export const api = {
   newSession: () => invoke<void>("new_session"),
   undo: () => invoke<RestoreReport>("undo_last_change"),
   setAutoApproveEdits: (enabled: boolean) => invoke<void>("set_auto_approve_edits", { enabled }),
+  setAllowPaidModels: (enabled: boolean) => invoke<RefreshResult>("set_allow_paid_models", { enabled }),
   getSettings: () => invoke<Settings>("get_settings"),
   addApiKey: (key: string) => invoke<AddKeyResult>("add_api_key", { key }),
   removeApiKey: (provider: ProviderId) => invoke<RefreshResult>("remove_api_key", { provider }),
@@ -126,6 +129,9 @@ export const api = {
   openSession: (sessionId: string) => invoke<OpenedSession>("open_session", { sessionId }),
   deleteSession: (sessionId: string) => invoke<void>("delete_session", { sessionId }),
 };
+
+/** Providers that cost money; used only when paid models are allowed. */
+export const PAID_PROVIDERS: ProviderId[] = ["openai"];
 
 export const PROVIDER_LABELS: Record<ProviderId, string> = {
   groq: "Groq",

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type SessionSummary } from "../lib/api";
+import { CollapseButton } from "./SidebarRail";
 
 interface Props {
   workspace: string | null;
@@ -9,6 +10,7 @@ interface Props {
   busy: boolean;
   onOpen: (id: string) => void;
   onDelete: (id: string) => void;
+  onCollapse: () => void;
 }
 
 const ALL_FOLDERS_KEY = "history.allFolders";
@@ -29,7 +31,7 @@ function folderName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
 
-export function HistoryPanel({ workspace, activeId, version, busy, onOpen, onDelete }: Props) {
+export function HistoryPanel({ workspace, activeId, version, busy, onOpen, onDelete, onCollapse }: Props) {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [allFolders, setAllFolders] = useState(() => localStorage.getItem(ALL_FOLDERS_KEY) === "1");
   const [confirming, setConfirming] = useState<string | null>(null);
@@ -61,10 +63,13 @@ export function HistoryPanel({ workspace, activeId, version, busy, onOpen, onDel
     <aside className="flex w-64 shrink-0 flex-col border-r border-zinc-800 bg-zinc-950">
       <div className="flex items-center justify-between border-b border-zinc-800 px-3 py-2">
         <span className="text-xs font-medium text-zinc-300">Chats</span>
-        <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-500">
-          <input type="checkbox" checked={allFolders} onChange={(e) => toggleAll(e.target.checked)} />
-          All folders
-        </label>
+        <div className="flex items-center gap-2">
+          <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-500">
+            <input type="checkbox" checked={allFolders} onChange={(e) => toggleAll(e.target.checked)} />
+            All folders
+          </label>
+          <CollapseButton side="left" onClick={onCollapse} />
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto overflow-x-hidden">

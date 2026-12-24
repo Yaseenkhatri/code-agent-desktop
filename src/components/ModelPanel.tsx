@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { CollapseButton } from "./SidebarRail";
 import { api, PAID_PROVIDERS, PROVIDER_LABELS, type ModelPrefs, type ModelStatus, type ProviderId } from "../lib/api";
 
 interface Props {
@@ -9,6 +10,7 @@ interface Props {
   onPrefs: (prefs: ModelPrefs) => Promise<void>;
   /** Names of custom providers, shown instead of "Custom 1". */
   labels?: Partial<Record<ProviderId, string>>;
+  onCollapse: () => void;
 }
 
 const STATE_STYLE: Record<ModelStatus["state"], { dot: string; label: string }> = {
@@ -86,7 +88,7 @@ function RowButton({
   );
 }
 
-export function ModelPanel({ models, refreshing, onRefresh, onPrefs, labels = {} }: Props) {
+export function ModelPanel({ models, refreshing, onRefresh, onPrefs, labels = {}, onCollapse }: Props) {
   const now = useNow();
   const [prefs, setPrefs] = useState<ModelPrefs>(NO_PREFS);
   const [saving, setSaving] = useState(false);
@@ -196,6 +198,7 @@ export function ModelPanel({ models, refreshing, onRefresh, onPrefs, labels = {}
           >
             {refreshing ? "…" : "Refresh"}
           </button>
+          <CollapseButton side="right" onClick={onCollapse} />
         </div>
       </div>
 

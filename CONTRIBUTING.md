@@ -135,7 +135,15 @@ For an urgent bug in a released version:
 No write access? Fork the repo, create your branch in the fork, and open a PR from your fork into `staging`. Everything else is the same.
 
 ## Reporting bugs
-Open an issue with: what you did, what you expected, what happened, your OS, and which provider/model was active (shown in the app header). **Never paste API keys** in issues, logs or screenshots.
+Open an issue and choose **Bug report**: the form asks for what you did, what you expected, what happened, your OS, and which provider/model was active (shown in the app header). Ideas go in **Feature request**. **Never paste API keys** in issues, logs or screenshots.
+
+**Security problems** (the agent escaping the project folder, skipping an approval, leaking keys) are reported privately: see [SECURITY.md](SECURITY.md).
+
+## Dependency updates
+Dependabot opens weekly PRs into `staging` for npm, Cargo and GitHub Actions updates (minor and patch updates grouped). They go through CI and maintainer approval like any other PR.
+
+## Code of conduct
+Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## License
 By contributing, you agree your contributions are licensed under the [MIT License](LICENSE).

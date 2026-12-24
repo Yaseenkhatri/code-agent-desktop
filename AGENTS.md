@@ -24,7 +24,7 @@ code-agent-desktop/
 │   ├── App.tsx                      # Layout: header, chat, model panel
 │   ├── lib/api.ts                   # Typed wrappers for every Tauri command
 │   ├── hooks/useAgent.ts            # Chat state from agent:* events
-│   └── components/                  # ChatView, ApprovalCard (diff), HistoryPanel (past chats), ModelPanel (usage, model order), SettingsModal (keys) + CustomProviders
+│   └── components/                  # ChatView + Markdown (formatted replies), ApprovalCard (diff), HistoryPanel (past chats), ModelPanel (usage, model order), SettingsModal (keys) + CustomProviders
 └── src-tauri/src/
     ├── lib.rs                       # Tauri builder, state, invoke_handler
     ├── agent.rs                     # Agent loop, tools schema, approvals, context compaction

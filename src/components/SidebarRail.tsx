@@ -16,22 +16,32 @@ export function SidebarRail({ side, label, hint, onExpand }: Props) {
         side === "left" ? "border-r" : "border-l"
       } border-zinc-800`}
     >
-      <span className="text-sm leading-none">{side === "left" ? "»" : "«"}</span>
+      <span className="rounded bg-zinc-800 px-1 py-0.5 text-base leading-none text-zinc-200">{side === "left" ? "»" : "«"}</span>
       <span className="text-xs font-medium tracking-wide [writing-mode:vertical-rl]">{label}</span>
       {hint && <span className="text-[10px] text-zinc-600 [writing-mode:vertical-rl]">{hint}</span>}
     </button>
   );
 }
 
-/** The button in a side panel's header that collapses it. */
+/** Full-width bar at the bottom of a side panel that collapses it. */
 export function CollapseButton({ side, onClick }: { side: "left" | "right"; onClick: () => void }) {
   return (
     <button
       onClick={onClick}
       title="Collapse panel"
-      className="rounded px-1.5 py-0.5 text-sm leading-none text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+      className={`flex w-full shrink-0 items-center gap-2 border-t border-zinc-800 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white ${
+        side === "left" ? "justify-start" : "justify-end"
+      }`}
     >
-      {side === "left" ? "«" : "»"}
+      {side === "left" ? (
+        <>
+          <span className="text-base leading-none">«</span> Collapse
+        </>
+      ) : (
+        <>
+          Collapse <span className="text-base leading-none">»</span>
+        </>
+      )}
     </button>
   );
 }

@@ -198,7 +198,6 @@ export function ModelPanel({ models, refreshing, onRefresh, onPrefs, labels = {}
           >
             {refreshing ? "…" : "Refresh"}
           </button>
-          <CollapseButton side="right" onClick={onCollapse} />
         </div>
       </div>
 
@@ -348,6 +347,7 @@ export function ModelPanel({ models, refreshing, onRefresh, onPrefs, labels = {}
         The agent tries providers top to bottom and switches when a model hits its limit. Tick a provider to use it;
         open it to reorder, pin or turn off single models.
       </div>
+      <CollapseButton side="right" onClick={onCollapse} />
     </aside>
   );
 }

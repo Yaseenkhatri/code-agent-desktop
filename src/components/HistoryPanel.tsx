@@ -63,13 +63,10 @@ export function HistoryPanel({ workspace, activeId, version, busy, onOpen, onDel
     <aside className="flex w-64 shrink-0 flex-col border-r border-zinc-800 bg-zinc-950">
       <div className="flex items-center justify-between border-b border-zinc-800 px-3 py-2">
         <span className="text-xs font-medium text-zinc-300">Chats</span>
-        <div className="flex items-center gap-2">
-          <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-500">
-            <input type="checkbox" checked={allFolders} onChange={(e) => toggleAll(e.target.checked)} />
-            All folders
-          </label>
-          <CollapseButton side="left" onClick={onCollapse} />
-        </div>
+        <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-500">
+          <input type="checkbox" checked={allFolders} onChange={(e) => toggleAll(e.target.checked)} />
+          All folders
+        </label>
       </div>
 
       <div className="flex-1 overflow-y-auto overflow-x-hidden">
@@ -128,6 +125,7 @@ export function HistoryPanel({ workspace, activeId, version, busy, onOpen, onDel
           );
         })}
       </div>
+      <CollapseButton side="left" onClick={onCollapse} />
     </aside>
   );
 }

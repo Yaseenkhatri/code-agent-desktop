@@ -2,7 +2,7 @@
   "name": "code-agent-desktop",
   "private": true,
   "license": "MIT",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -15,7 +15,9 @@
     "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-opener": "^2",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
@@ -24,7 +26,7 @@
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^6.0.2",
     "tailwindcss": "^4.3.5",
-    "typescript": "~6.0.3",
-    "vite": "^8.0.16"
+    "typescript": "~7.1.2",
+    "vite": "^8.4.5"
   }
 }

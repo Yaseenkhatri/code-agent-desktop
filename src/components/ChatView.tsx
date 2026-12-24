@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ChatItem } from "../hooks/useAgent";
 import { ApprovalCard } from "./ApprovalCard";
+import { Markdown } from "./Markdown";
 
 interface Props {
   items: ChatItem[];
@@ -40,8 +41,8 @@ function Item({
       );
     case "assistant":
       return (
-        <div className="max-w-[95%] whitespace-pre-wrap [overflow-wrap:anywhere] text-sm leading-6 text-zinc-200">
-          {item.text}
+        <div className="min-w-0 max-w-[95%] [overflow-wrap:anywhere] text-sm leading-6 text-zinc-200">
+          <Markdown text={item.text} />
           {item.open && <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-zinc-400 align-middle" />}
         </div>
       );

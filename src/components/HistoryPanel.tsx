@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type SessionSummary } from "../lib/api";
+import { CollapseButton } from "./SidebarRail";
 
 interface Props {
   workspace: string | null;
@@ -9,6 +10,7 @@ interface Props {
   busy: boolean;
   onOpen: (id: string) => void;
   onDelete: (id: string) => void;
+  onCollapse: () => void;
 }
 
 const ALL_FOLDERS_KEY = "history.allFolders";
@@ -29,7 +31,7 @@ function folderName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
 
-export function HistoryPanel({ workspace, activeId, version, busy, onOpen, onDelete }: Props) {
+export function HistoryPanel({ workspace, activeId, version, busy, onOpen, onDelete, onCollapse }: Props) {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [allFolders, setAllFolders] = useState(() => localStorage.getItem(ALL_FOLDERS_KEY) === "1");
   const [confirming, setConfirming] = useState<string | null>(null);
@@ -123,6 +125,7 @@ export function HistoryPanel({ workspace, activeId, version, busy, onOpen, onDel
           );
         })}
       </div>
+      <CollapseButton side="left" onClick={onCollapse} />
     </aside>
   );
 }

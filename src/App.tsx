@@ -5,11 +5,13 @@ import { ChatView } from "./components/ChatView";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { ModelPanel } from "./components/ModelPanel";
 import { SettingsModal } from "./components/SettingsModal";
+import { SidebarRail } from "./components/SidebarRail";
 import { useAgent } from "./hooks/useAgent";
 import { api, type ModelPrefs, type ModelStatus, type ProviderId, type Settings } from "./lib/api";
 
 const WORKSPACE_KEY = "workspace";
 const SHOW_HISTORY_KEY = "history.visible";
+const SHOW_MODELS_KEY = "models.visible";
 
 function App() {
   const [workspace, setWorkspace] = useState<string | null>(() => localStorage.getItem(WORKSPACE_KEY));
@@ -18,6 +20,7 @@ function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [showHistory, setShowHistory] = useState(() => localStorage.getItem(SHOW_HISTORY_KEY) !== "0");
+  const [showModels, setShowModels] = useState(() => localStorage.getItem(SHOW_MODELS_KEY) !== "0");
   const agent = useAgent(workspace);
 
   const [customNames, setCustomNames] = useState<Partial<Record<ProviderId, string>>>({});
@@ -54,6 +57,11 @@ function App() {
   const toggleHistory = () => {
     localStorage.setItem(SHOW_HISTORY_KEY, showHistory ? "0" : "1");
     setShowHistory(!showHistory);
+  };
+
+  const toggleModels = () => {
+    localStorage.setItem(SHOW_MODELS_KEY, showModels ? "0" : "1");
+    setShowModels(!showModels);
   };
 
   /** Reopens a past chat; its project folder becomes the open folder. */
@@ -141,7 +149,7 @@ function App() {
       </header>
 
       <div className="flex min-h-0 flex-1">
-        {showHistory && (
+        {showHistory ? (
           <HistoryPanel
             workspace={workspace}
             activeId={agent.sessionId}
@@ -149,7 +157,10 @@ function App() {
             busy={agent.busy}
             onOpen={openChat}
             onDelete={agent.deleteChat}
+            onCollapse={toggleHistory}
           />
+        ) : (
+          <SidebarRail side="left" label="Chats" onExpand={toggleHistory} />
         )}
         <ChatView
           items={agent.items}
@@ -161,13 +172,23 @@ function App() {
           onCancel={agent.cancel}
           onResolve={agent.resolveApproval}
         />
-        <ModelPanel
-          models={models}
-          refreshing={refreshing}
-          onRefresh={refresh}
-          onPrefs={savePrefs}
-          labels={customNames}
-        />
+        {showModels ? (
+          <ModelPanel
+            models={models}
+            refreshing={refreshing}
+            onRefresh={refresh}
+            onPrefs={savePrefs}
+            labels={customNames}
+            onCollapse={toggleModels}
+          />
+        ) : (
+          <SidebarRail
+            side="right"
+            label="Models"
+            hint={`${models.filter((m) => m.state === "ready").length} ready`}
+            onExpand={toggleModels}
+          />
+        )}
       </div>
 
       {showSettings && settings && (

@@ -21,7 +21,7 @@ Never push directly to `main` or `staging`. Both are protected, so GitHub will r
 | `feat/…`, `fix/…` etc. | Your work. One branch per change. | You |
 
 ```text
-feat/router-ui ──PR──▶ staging ──release PR──▶ main ──tag v0.2.0──▶ installers
+feat/router-ui ──PR──▶ staging ──release PR──▶ main ──tag vX.Y.Z──▶ installers
 fix/edit-crlf  ──PR──▶ staging
 ```
 
@@ -120,6 +120,7 @@ Open an issue before writing code for:
    git tag vX.Y.Z && git push origin vX.Y.Z
    ```
 6. The Release workflow builds installers for Windows, macOS and Linux into a **draft** GitHub Release. Check it, write release notes, publish.
+7. If one platform's build fails or is cancelled (for example, no macOS runner was available), rebuild just that platform: **Actions** → **Release** → **Run workflow**, enter the tag (`vX.Y.Z`) and pick the platform. The installers are added to the same draft.
 
 We follow [Semantic Versioning](https://semver.org). Before 1.0, minor versions may contain breaking changes.
 

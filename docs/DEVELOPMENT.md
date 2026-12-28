@@ -1,6 +1,6 @@
 # Developer Guide
 
-Everything you need to work on Code Agent Desktop. For the branch and pull-request rules, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+Everything you need to work on Code Agent Desktop. For the branch and pull-request rules, see [CONTRIBUTING.md](../CONTRIBUTING.md). Using the app rather than changing it? See the [User Guide](USER_GUIDE.md).
 
 ## Contents
 1. [What we're building](#1-what-were-building)

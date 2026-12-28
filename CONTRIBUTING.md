@@ -2,10 +2,13 @@
 
 Thanks for helping. This file covers **how changes get into the project**. For setup, architecture and how the code works, read the [Developer Guide](docs/DEVELOPMENT.md) first.
 
+> **⚠️ Open every pull request into `staging`, not `main`.**
+> `main` holds only released code and is the branch you see first on GitHub. Pull requests into `main` are not merged: an automatic check fails them. If you opened one by mistake, click **Edit** next to the PR title and change the base branch to `staging`.
+
 ## The short version
-1. Branch off `staging`: `git checkout staging && git pull && git checkout -b feat/short-name`
+1. Branch off `staging` (not `main`, the default branch): `git checkout staging && git pull && git checkout -b feat/short-name`
 2. Make one focused change, with tests.
-3. Run the checks (below), then push and open a pull request **into `staging`**.
+3. Run the checks (below), then push and open a pull request **into `staging`**. GitHub suggests `main` as the base: change it to `staging` before you click **Create pull request**.
 4. Get the maintainer's approval and green CI; the maintainer squash-merges.
 
 Never push directly to `main` or `staging`. Both are protected, so GitHub will refuse.
@@ -16,8 +19,8 @@ Never push directly to `main` or `staging`. Both are protected, so GitHub will r
 
 | Branch | Purpose | Who merges into it |
 |---|---|---|
-| `main` | Released code. Every release is a tag on `main`. | Maintainers only, from `staging` (or a hotfix) |
-| `staging` | Integration branch and **default branch**: the next release, tested together. Target for all PRs. | The maintainer, through an approved PR |
+| `main` | **Default branch.** Released code only: what users see. Every release is a tag on `main`. | Maintainers only, from `staging` (or a hotfix). Other PRs into `main` fail the *Main PR Guard* check |
+| `staging` | Integration branch: the next release, tested together. **Target for all PRs.** | The maintainer, through an approved PR |
 | `feat/…`, `fix/…` etc. | Your work. One branch per change. | You |
 
 ```text
@@ -133,7 +136,7 @@ For an urgent bug in a released version:
 ---
 
 ## Outside contributors
-No write access? Fork the repo, create your branch in the fork, and open a PR from your fork into `staging`. Everything else is the same.
+No write access? Fork the repo: on the fork page, **untick "Copy the `main` branch only"** so your fork gets `staging` too. Create your branch from `staging` in the fork, and open a PR from your fork into `staging` of this repository. Everything else is the same.
 
 ## Reporting bugs
 Open an issue and choose **Bug report**: the form asks for what you did, what you expected, what happened, your OS, and which provider/model was active (shown in the app header). Ideas go in **Feature request**. **Never paste API keys** in issues, logs or screenshots.

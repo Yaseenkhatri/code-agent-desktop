@@ -24,6 +24,17 @@ The installers are not code-signed yet, so your system will warn you the first t
 - **Windows:** on "Windows protected your PC", click **More info** → **Run anyway**.
 - **macOS:** right-click the app → **Open**, then **Open** again. If macOS says the app is damaged, run `xattr -cr "/Applications/code-agent-desktop.app"` in Terminal.
 
+**Also install [Git](https://git-scm.com/downloads):** Undo needs it.
+
+## Quick start
+1. Get a free key from [Groq](https://console.groq.com/keys) or [OpenRouter](https://openrouter.ai/keys), or start [Ollama](https://ollama.com) (no key needed).
+2. Open the app → **Settings** → paste the key → **Add key**.
+3. Click **Open folder…** and pick your project.
+4. Ask for a change, e.g. *"Add input validation to the signup form"*, and press Enter.
+5. Review each edit or command and click **Apply** / **Run** or **Reject**. **Undo** reverts the last change.
+
+Full instructions, privacy details and troubleshooting: **[User Guide](docs/USER_GUIDE.md)**.
+
 ## Status
 Actively developed (v0.4). Expect rough edges and report them in [Issues](https://github.com/Yaseenkhatri/code-agent-desktop/issues).
 

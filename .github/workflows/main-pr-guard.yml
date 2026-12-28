@@ -1,0 +1,31 @@
+name: Main PR Guard
+
+# Only release PRs (from `staging`) and maintainer hotfixes (`hotfix/…` in this
+# repository) may target `main`. Everything else must go to `staging`.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+jobs:
+  check-source-branch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the PR comes from staging or a hotfix branch
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          if [ "$HEAD_REPO" = "$BASE_REPO" ]; then
+            case "$HEAD_REF" in
+              staging|hotfix/*)
+                echo "OK: '$HEAD_REF' may target main."
+                exit 0
+                ;;
+            esac
+          fi
+          echo "::error title=Wrong target branch::Pull requests must target 'staging', not 'main'. Click 'Edit' next to the PR title and change the base branch to 'staging'. See CONTRIBUTING.md."
+          exit 1
